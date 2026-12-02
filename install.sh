@@ -4,7 +4,7 @@ umask 077
 
 # =========================================================
 # Debian 13: Xray VLESS-WS + VLESS-REALITY + Node Monitor
-# Installs panel_dual.py from the configured GitHub raw URL.
+# Installs panel.py from the configured GitHub raw URL.
 # Cloudflared is intentionally not installed or configured.
 #
 # 用法：
@@ -2364,10 +2364,10 @@ set_stage "5/8 安装面板"
 green "[5/8] 安装 Node Monitor 面板"
 
 curl -fsSL "$PANEL_URL" -o "$PANEL_FILE" ||
-  die "下载 panel_dual.py 失败。请确认该文件已上传到 GitHub 仓库指定路径。"
+  die "下载 panel.py 失败。请确认该文件已上传到 GitHub 仓库指定路径。"
 
 grep -q 'PANEL_CONFIG = Path("/etc/node-panel/panel-config.json")' "$PANEL_FILE" ||
-  die "下载到的文件不是预期的 panel_dual.py。"
+  die "下载到的文件不是预期的 panel.py。"
 
 record_hash "$PANEL_FILE"
 
@@ -2650,7 +2650,7 @@ echo
 echo "查看日志："
 echo "  journalctl -u xray -u node-panel -n 50 --no-pager"
 echo
-yellow "注意：请先将 panel_dual.py 上传到配置的 GitHub 仓库路径，再运行本脚本。"
+yellow "注意：请先将 panel.py 上传到配置的 GitHub 仓库路径，再运行本脚本。"
 
 # 所有检查通过，正式提交安装事务；之后不再自动回滚。
 # 顺序至关重要：必须先成功写入磁盘状态并回读验证，才能关闭自动回滚。
