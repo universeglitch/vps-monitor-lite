@@ -158,13 +158,17 @@ PYTEST
 }
 
 test_safety_help_and_sources(){
-  echo 'T48 current filename in help; both download sources unchanged'
+  echo 'T48 current filename in help; both download sources reference the current panel filename'
   lib
-  local out
+  local out want_panel_url
   out="$(bash "$SRC" --help)"
   expect_ok 'help uses current entrypoint' grep -q 'bash install.sh --recover' <<< "$out"
   if grep -q 'install-dual.sh' <<< "$out"; then no 'help retains archived entrypoint'; else ok 'help has no archived entrypoint'; fi
   if grep -q 'install-dual.sh' "$SRC"; then no 'installer retains stale filename'; else ok 'installer has no stale filename'; fi
-  expect_ok 'panel URL unchanged' grep -Fxq 'PANEL_URL="https://raw.githubusercontent.com/universeglitch/vps-monitor-lite/main/panel_dual.py"' "$SRC"
+  # 面板源文件已重命名为 panel.py；安装与更新脚本必须下载同一个存在文件，
+  # 否则任一入口都会因 404 而失败。
+  want_panel_url='PANEL_URL="https://raw.githubusercontent.com/universeglitch/vps-monitor-lite/main/panel.py"'
+  expect_ok 'install.sh panel URL uses current filename' grep -Fxq "$want_panel_url" "$SRC"
+  expect_ok 'update.sh panel URL uses current filename' grep -Fxq "$want_panel_url" "$ROOT/update.sh"
   expect_ok 'Xray URL unchanged' grep -Fxq 'XRAY_INSTALL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"' "$SRC"
 }
