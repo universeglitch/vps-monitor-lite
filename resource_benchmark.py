@@ -34,7 +34,6 @@ import hashlib
 import json
 import math
 import os
-import queue
 import re
 import secrets
 import select
@@ -43,7 +42,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -275,19 +273,26 @@ def _peak_window(source, directory):
     path = source._resolve(directory.rstrip('/') + '/memory.peak')
     reset = 'unsupported'
     flags = os.O_NOFOLLOW | os.O_CLOEXEC
+    writable = source.root == Path('/')
+    unsupported = (errno.EINVAL, errno.EROFS, errno.ENOTSUP)
     try:
-        fd = os.open(path, flags | (os.O_RDWR if source.root == Path('/') else os.O_RDONLY))
-    except OSError as exc:
-        if source.root == Path('/') and exc.errno not in (errno.EINVAL, errno.EROFS, errno.ENOTSUP):
-            raise Blocked('memory.peak reset cannot be opened: ' + type(exc).__name__) from None
-        fd = os.open(path, flags | os.O_RDONLY)
-    try:
-        if source.root == Path('/'):
+        if writable:
             try:
-                if os.write(fd, b'0') == 1:
-                    reset = 'applied'
+                fd = os.open(path, flags | os.O_RDWR)
             except OSError as exc:
-                reset = 'unsupported' if exc.errno in (errno.EINVAL, errno.EROFS, errno.ENOTSUP) else 'failed'
+                if exc.errno not in unsupported:
+                    raise
+                writable = False
+        if not writable:
+            fd = os.open(path, flags | os.O_RDONLY)
+    except OSError as exc:
+        raise Blocked('memory.peak reset cannot be opened: ' + type(exc).__name__) from None
+    try:
+        if writable:
+            try:
+                reset = 'applied' if os.write(fd, b'0') == 1 else 'failed'
+            except OSError as exc:
+                reset = 'unsupported' if exc.errno in unsupported else 'failed'
         yield fd, reset
     finally:
         os.close(fd)
@@ -752,21 +757,25 @@ def _describe_exception(exc):
     return text
 
 
-def _event_problem(before, after):
-    """Return a reason when cgroup pressure/OOM counters changed in a sample."""
-    try:
-        left = before['levels']
-        right = after['levels']
-        if len(left) != len(right):
-            return 'cgroup event ancestry changed during measurement'
-        for index, (old, new) in enumerate(zip(left, right)):
-            old_events, new_events = old.get('events'), new.get('events')
-            if not isinstance(old_events, dict) or not isinstance(new_events, dict):
+def _scope_change_problem(before, after):
+    """Check two observations of the same scope, including its lifetime peak."""
+    if (compare_environments(before, after)['state'] != EQUIVALENT or
+            before['self_path'] != after['self_path']):
+        return 'scope limits, membership or ancestry changed during measurement'
+    left, right = before['levels'], after['levels']
+    for leaf in (left[0], right[0]):
+        if (leaf.get('peak_status') != 'ok' or type(leaf.get('peak')) is not int or
+                type(leaf.get('current')) is not int or not 0 <= leaf['current'] <= leaf['peak']):
+            return 'scope memory.peak is unavailable or inconsistent'
+    if right[0]['peak'] < left[0]['peak']:
+        return 'scope lifetime peak decreased during measurement'
+    for index, (old, new) in enumerate(zip(left, right)):
+        for events in (old.get('events'), new.get('events')):
+            if (not isinstance(events, dict) or not all(k in events for k in rp.EVENT_KEYS_REQUIRED) or
+                    any(type(n) is not int or n < 0 for n in events.values())):
                 return 'cgroup events are unavailable during measurement'
-            if old_events != new_events:
-                return 'cgroup memory pressure or OOM event changed at level %d' % index
-    except (KeyError, TypeError):
-        return 'cgroup events are malformed during measurement'
+        if old['events'] != new['events'] or old.get('events_low_present') != new.get('events_low_present'):
+            return 'cgroup memory pressure or OOM event changed at level %d' % index
     return None
 
 
@@ -802,33 +811,37 @@ def run_scope_operation(op, source=None, capabilities=None, *, unit=None):
             fixture = build_fixture(op, capabilities)
             prepared = fixture.prepare()
         with _peak_window(src, directory) as (fd, reset):
+            if reset not in ('applied', 'unsupported'):
+                raise Blocked('memory.peak reset failed')
             before = read_self_memory(src)
-            if before['dir'] != directory or before['peak_status'] != 'ok':
+            if (before['dir'] != directory or before['peak_status'] != 'ok' or
+                    before['peak'] < before['current']):
                 raise Blocked('pre-operation cgroup changed or peak unavailable')
             if op == IDLE_OP:
                 time.sleep(IDLE_WINDOW)
             elif fixture.invoke(prepared) not in (None, 0):
                 raise OperationFailed(op + ' reported a non-zero outcome')
-            peak = _nonneg_int_field(os.pread(fd, 64, 0).decode('ascii').strip(), 'memory.peak')
-        if reset == 'failed':
-            raise Blocked('memory.peak reset failed')
+            # Only this descriptor carries the reset baseline. New opens see the
+            # lifetime peak, which can include a much larger preparation cost.
+            try:
+                peak = _nonneg_int_field(os.pread(fd, 64, 0).decode('ascii').strip(), 'memory.peak')
+            except (OSError, UnicodeError, BenchmarkError) as exc:
+                raise Blocked('cannot read scope peak: ' + str(exc)) from exc
         after = read_self_memory(src)
         if (after['dir'] != directory or after['peak_status'] != 'ok' or
-                after['peak'] is None or peak < before['current'] or after['peak'] < before['current']):
+                not before['current'] <= peak <= after['peak'] or after['peak'] < before['peak'] or
+                (reset == 'unsupported' and peak < before['peak'])):
             raise Blocked('inconsistent final peak or cgroup changed')
         if unit is not None and _scope_identity(src, directory, unit, os.getpid()) != identity:
             raise Blocked('scope was replaced')
         final = read_envelope(src)
-        if (final['self_path'] != envelope['self_path'] or
-                compare_environments(envelope, final)['state'] != EQUIVALENT or
-                any(a['events'] != b['events'] for a, b in zip(envelope['levels'], final['levels']))):
-            raise Blocked('scope limits, membership or memory events changed during measurement')
-        event_issue = _event_problem(envelope, final)
-        if event_issue:
-            raise Blocked(event_issue)
-        final_peak = after['peak']
-        result.update(status=STATUS_OK, increment=compute_increment(before['current'], final_peak),
-                      pre_current=before['current'], final_peak=final_peak, reset=reset,
+        problem = _scope_change_problem(envelope, final)
+        if problem:
+            raise Blocked(problem)
+        if final['levels'][0]['peak'] < after['peak']:
+            raise Blocked('scope lifetime peak decreased after measurement')
+        result.update(status=STATUS_OK, increment=compute_increment(before['current'], peak),
+                      pre_current=before['current'], final_peak=peak, reset=reset,
                       scope_envelope=envelope, final_scope_envelope=final,
                       boundary=_boundary_digest(envelope))
     except (Blocked, rp.ProbeError) as exc:
@@ -944,27 +957,29 @@ class RealScopeMeter:
         return SYSTEMD_RUN
 
     @staticmethod
-    def _read_line_with_timeout(stream, timeout):
-        """Read one line with a hard timeout; return ``(line, failure)``.
+    def _read_line_with_timeout(stream, timeout, limit=MAX_PROFILE_BYTES):
+        """Read one bounded protocol line. Readiness only promises *some* bytes.
 
-        ``stdout.readline()`` blocks indefinitely, so the deadline can never be
-        enforced around it. A helper thread performs the read and hands the
-        result back through a queue; on timeout the caller terminates the child.
+        Use the same deadline for every fragment, without leaving a reader
+        thread holding the stream lock when the parent needs to close the pipe.
         """
-        outcome = queue.Queue(maxsize=1)
-
-        def reader():
-            try:
-                outcome.put((stream.readline(MAX_PROFILE_BYTES + 1), None))
-            except Exception as exc:  # pragma: no cover - defensive
-                outcome.put((None, type(exc).__name__))
-
-        worker = threading.Thread(target=reader, daemon=True)
-        worker.start()
+        deadline = time.monotonic() + timeout
+        data = bytearray()
         try:
-            return outcome.get(timeout=timeout)
-        except queue.Empty:
-            return None, 'timeout'
+            fd = stream.fileno()
+            while len(data) < limit:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                    return None, 'timeout'
+                chunk = os.read(fd, min(8192, limit - len(data)))
+                if not chunk:
+                    return None, 'EOF'
+                data.extend(chunk)
+                if b'\n' in chunk:
+                    return data.decode('ascii'), None
+            return None, 'protocol line too long'
+        except (OSError, ValueError) as exc:
+            return None, type(exc).__name__
 
     def _terminate(self, proc, unit):
         """Address only this run's fresh scope, including descendants in other sessions."""
@@ -972,16 +987,25 @@ class RealScopeMeter:
             if proc.poll() is None:
                 proc.kill()
             proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Blocked('cannot reap scope controller: ' + unit) from exc
         finally:
             if self.popen is None:
-                subprocess.run([SYSTEMCTL, 'stop', unit], capture_output=True, timeout=15)
-                self._confirm_scope_stopped(unit, timeout=5)
+                try:
+                    subprocess.run([SYSTEMCTL, 'stop', unit], capture_output=True, timeout=15)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise Blocked('scope stop failed: ' + unit) from exc
+                finally:
+                    self._confirm_scope_stopped(unit, timeout=5)
 
     @staticmethod
     def _systemd_state(unit):
-        state = subprocess.run([SYSTEMCTL, 'show', unit, '-p', 'LoadState', '-p', 'ActiveState',
-                                '-p', 'SubState', '-p', 'MainPID', '-p', 'ControlGroup'],
-                               capture_output=True, timeout=5, check=False)
+        try:
+            state = subprocess.run([SYSTEMCTL, 'show', unit, '-p', 'LoadState', '-p', 'ActiveState',
+                                    '-p', 'SubState', '-p', 'MainPID', '-p', 'ControlGroup'],
+                                   capture_output=True, timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Blocked('cannot inspect scope state: ' + unit) from exc
         if state.returncode:
             raise Blocked('cannot inspect scope state: ' + unit)
         values = {}
@@ -997,13 +1021,14 @@ class RealScopeMeter:
         deadline = time.monotonic() + timeout
         while True:
             state = self._systemd_state(unit)
-            if state.get('LoadState') == 'not-found':
+            load, active = state.get('LoadState'), state.get('ActiveState')
+            gone = load == 'not-found' and active in (None, 'inactive')
+            inactive = load == 'loaded' and active == 'inactive'
+            if ((gone or inactive) and state.get('MainPID', '0') == '0' and
+                    state.get('SubState', 'dead') == 'dead'):
                 return
-            if 'LoadState' not in state or 'ActiveState' not in state:
-                raise Blocked('scope state is incomplete: ' + unit)
-            active = state.get('ActiveState')
-            if active not in ('active', 'activating', 'deactivating'):
-                return
+            if load != 'loaded' or active not in ('active', 'activating', 'deactivating'):
+                raise Blocked('scope state is incomplete or inconsistent: ' + unit)
             if time.monotonic() >= deadline:
                 raise Blocked('scope shutdown not confirmed: ' + unit)
             time.sleep(0.05)
@@ -1013,10 +1038,9 @@ class RealScopeMeter:
             raise Blocked('wrong scope or operation in RESULT')
         if result['status'] != STATUS_OK:
             return
-        pid = result.get('pid')
-        if type(pid) is not int or pid <= 0 or not self.service_envelope:
-            raise Blocked('missing controller identity or service envelope')
-        scope = result.get('scope_envelope')
+        if not _valid_local_result(result, op):
+            raise Blocked('invalid controller identity or scope evidence')
+        pid, scope = result['pid'], result['scope_envelope']
         if compare_environments(self.service_envelope, scope)['state'] != EQUIVALENT:
             raise Blocked('scope is not equivalent to the service')
         src = rp.Source('/')
@@ -1025,10 +1049,7 @@ class RealScopeMeter:
             raise Blocked('controller does not belong to the reported scope')
         observed = read_envelope(src, scope['self_path'])
         _scope_identity(src, observed['levels'][0]['dir'], unit, pid)
-        if (compare_environments(self.service_envelope, observed)['state'] != EQUIVALENT or
-                not _valid_reading(result, op, _boundary_digest(observed)) or
-                observed['levels'][0]['peak_status'] != 'ok' or
-                observed['levels'][0]['peak'] < result['final_peak']):
+        if _scope_change_problem(result['final_scope_envelope'], observed):
             raise Blocked('scope evidence disagrees with the kernel')
 
     def measure(self, op, fixture=None):
@@ -1528,6 +1549,19 @@ def _valid_reading(record, op, boundary):
             and delta == peak - pre and delta < RAM_LIMIT)
 
 
+def _valid_local_result(record, op):
+    """Check live scope evidence before reducing it to the profile's reading fields."""
+    scope, final = record.get('scope_envelope'), record.get('final_scope_envelope')
+    pid = record.get('pid')
+    if (op not in (*LOCAL_OPS, IDLE_OP) or type(pid) is not int or pid <= 0 or
+            _scope_change_problem(scope, final)):
+        return False
+    return (_valid_reading(record, op, _boundary_digest(scope)) and
+            Path(scope['self_path']).name == record['unit'] and
+            record['final_peak'] <= final['levels'][0]['peak'] and
+            (record['reset'] == 'applied' or record['final_peak'] >= scope['levels'][0]['peak']))
+
+
 def measure_operation(meter, op, fixture, samples=N_MIN, *, observe=None):
     """Collect ``samples`` measurements for one operation.
 
@@ -1563,17 +1597,15 @@ def summarize_operation(results):
     """Reduce per-sample results into one operation record."""
     good = []
     invalid = []
+    seen = set()
+    op = results[0].get('op') if results else None
     for record in results:
         if record.get('status') != STATUS_OK or record.get('cleanup_issue'):
             continue
-        scope = record.get('scope_envelope')
-        try:
-            boundary = _boundary_digest(scope) if _valid_boundary(scope) else None
-        except (KeyError, TypeError):
-            boundary = None
-        if boundary is None or not _valid_reading(record, record.get('op'), boundary):
+        if not _valid_local_result(record, op) or record['unit'] in seen:
             invalid.append('invalid scope or peak evidence')
         else:
+            seen.add(record['unit'])
             good.append(record)
     increments = [r['increment'] for r in good]
     blocked = [r.get('reason', 'blocked') for r in results if r.get('status') == STATUS_BLOCKED]
@@ -2064,7 +2096,7 @@ def _fsync_fd(fd):
     os.fsync(fd)
 
 
-def _atomic_write(path, raw, mode=0o600):
+def _atomic_write(path, raw, mode=0o600, *, before_replace=None):
     """Write ``raw`` to ``path`` through a same-directory rename, then fsync.
 
     Raises :class:`UncertainWrite` when the rename has already happened but the
@@ -2082,6 +2114,8 @@ def _atomic_write(path, raw, mode=0o600):
             os.fsync(fd)
         os.close(fd)
         fd = None
+        if before_replace is not None:
+            before_replace()
         os.replace(tmp, path)
         replaced = True
     finally:
@@ -2375,8 +2409,14 @@ class ProfileWriter:
             return False, None, [str(exc)]
         return True, profile, []
 
-    def _write_file(self, path, raw):
-        _atomic_write(path, raw)
+    def _write_file(self, path, raw, intent, pair):
+        def check_transaction():
+            # Staging and syncing the temporary file can take time. Check the
+            # expected state after that work, immediately before the rename.
+            if not self._transaction_matches(intent, pair):
+                raise BenchmarkError('transaction or protected files changed before replacement')
+
+        _atomic_write(path, raw, before_replace=check_transaction)
 
     def _journal_payload(self, reason, transaction=None, old_formal=None, old_backup=None):
         """Build the journal document: transaction identity plus recovery info."""
@@ -2446,9 +2486,25 @@ class ProfileWriter:
             return False, 'journal read-back failed'
         return True, None
 
-    def _clear_journal(self, expected):
-        """Only clear the exact transaction confirmed under the directory lock."""
-        if self._read_journal() != ('ok', expected):
+    def _transaction_matches(self, expected, pair):
+        """Check the WAL and both file digests for this exact transaction step.
+
+        The directory lock serializes writers, but other tools may edit a file
+        during a write or fsync. Only a confirmed absence matches a null digest.
+        """
+        formal, backup = pair
+        for path, digest in ((self.path, formal), (self.backup_path, backup)):
+            raw, reason = self._read_file(path)
+            if digest is None:
+                if reason != 'absent':
+                    return False
+            elif reason is not None or _sha256(raw) != digest:
+                return False
+        return self._read_journal() == ('ok', expected)
+
+    def _clear_journal(self, expected, pair):
+        """Only retire the WAL if the confirmed file pair still matches."""
+        if not self._transaction_matches(expected, pair):
             return False
         try:
             os.unlink(self.journal_path)
@@ -2502,19 +2558,21 @@ class ProfileWriter:
         state = self._scan()
         status, doc = self._read_journal()
         released = False
+        outcome = None
         if doc and doc['transaction'] and state['pair_valid']:
             pair = state['formal_digest'], state['backup_digest']
             old = doc['old_formal']
             # Only the three exact durable prefixes are possible. A valid but
             # unrelated backup or formal file cannot release this transaction.
             if pair == (doc['transaction'], old):
-                state['outcome'] = COMMITTED
+                outcome = COMMITTED
             elif pair in ((old, doc['old_backup']), (old, old)):
-                state['outcome'] = ABORTED
-            if 'outcome' in state:
+                outcome = ABORTED
+            if outcome is not None:
                 _fsync_dir(self.directory)
-                released = self._clear_journal(doc)
+                released = self._clear_journal(doc, pair)
         if released:
+            state['outcome'] = outcome
             self.disabled = False
             self.uncertain = False
         else:
@@ -2603,39 +2661,30 @@ class ProfileWriter:
                 reason += '; retained journal requires recheck'
                 return {'state': COMMIT_UNCERTAIN, 'reasons': [reason]}
             return {'state': ABORTED, 'reasons': [reason]}
-        # Back up only a *verified* existing formal; an invalid file is no backup.
+        old = intent['old_formal']
+        # Each rename starts from a specific (formal, backup) digest pair. A
+        # failed write can retire the WAL only if that pair is still intact.
+        writes = []
         if existing_valid:
+            writes.append(('backup', self.backup_path, existing_raw, (old, intent['old_backup'])))
+        writes.append(('formal', self.path, candidate_raw, (old, old)))
+        for label, path, raw, pair in writes:
             try:
-                self._write_file(self.backup_path, existing_raw)
-                if self._read_file(self.backup_path) != (existing_raw, None):
-                    return self.mark_uncertain('backup read-back mismatch')
-            except UncertainWrite:
-                return self.mark_uncertain('backup replace durability is uncertain')
+                self._write_file(path, raw, intent, pair)
+            except BenchmarkError as exc:
+                # Includes UncertainWrite after a successful rename.
+                return self.mark_uncertain(label + ': ' + str(exc))
             except OSError as exc:
-                reasons = ['backup write failed: ' + type(exc).__name__]
-                if not self._clear_journal(intent):
-                    return self.mark_uncertain(reasons[0])
-                return {'state': ABORTED, 'reasons': reasons}
-        if self._read_journal() != ('ok', intent) or self._read_file(self.path) != (existing_raw, existing_reason):
-            return self.mark_uncertain('transaction or old formal changed before replacement')
-        try:
-            _atomic_write(self.path, candidate_raw)
-        except UncertainWrite:
-            return self.mark_uncertain('formal rename completed but its directory fsync failed')
-        except OSError as exc:
-            reasons = ['formal write failed: ' + type(exc).__name__]
-            if not self._clear_journal(intent):
-                return self.mark_uncertain(reasons[0])
-            return {'state': ABORTED, 'reasons': reasons}
+                reason = label + ' write failed: ' + type(exc).__name__
+                if not self._clear_journal(intent, pair):
+                    return self.mark_uncertain(reason)
+                return {'state': ABORTED, 'reasons': [reason]}
         reread, _reread_reason = self._read_file(self.path)
         if reread != candidate_raw:
             return self.mark_uncertain('formal re-read did not match the candidate bytes')
         # --- confirm: the durable formal state is proven; clear the journal ---
-        if self._read_file(self.backup_path) != (existing_raw, existing_reason):
-            return self.mark_uncertain('final backup does not match old formal')
-        if not self._clear_journal(intent):
-            return self.mark_uncertain('the formal profile is durable but its write-ahead '
-                                       'journal could not be durably cleared')
+        if not self._clear_journal(intent, (transaction, old)):
+            return self.mark_uncertain('final file pair or durable journal removal could not be confirmed')
         return {'state': COMMITTED, 'reasons': [], 'fingerprint': profile['fingerprint'],
                 'backup_written': existing_valid}
 
@@ -2711,12 +2760,13 @@ class MeasurementSession:
         ops = list(local_ops if local_ops is not None else LOCAL_OPS)
         available, envelopes, issues = [], [], []
         idle, idle_readings = [], []
+        seen = set()
 
         def observe():
             value = self.sampler() if self.sampler else None
             if type(value) is int and 0 < value <= RAM_LIMIT:
                 available.append(value)
-            elif not issues:
+            elif 'incomplete service available observations' not in issues:
                 issues.append('incomplete service available observations')
 
         operations, per_op = {}, {}
@@ -2740,20 +2790,14 @@ class MeasurementSession:
                 if result.get('status') != STATUS_OK:
                     continue
                 envelope = result.get('scope_envelope')
-                try:
-                    boundary = _boundary_digest(envelope) if _valid_boundary(envelope) else None
-                    valid = (boundary is not None and
-                             compare_environments(self.service_envelope, envelope)['state'] == EQUIVALENT and
-                             _valid_reading(result, op, boundary) and
-                             Path(envelope['self_path']).name == result['unit'])
-                except (KeyError, TypeError, ValueError):
-                    valid = False
-                if valid:
+                if (_valid_local_result(result, op) and result['unit'] not in seen and
+                        compare_environments(self.service_envelope, envelope)['state'] == EQUIVALENT):
+                    seen.add(result['unit'])
                     envelopes.append(envelope)
                 else:
-                    result.update(status=STATUS_BLOCKED, reason='invalid sample or non-equivalent scope')
+                    result.update(status=STATUS_BLOCKED, reason='invalid, repeated or non-equivalent scope sample')
             if op == IDLE_OP:
-                idle_readings = [{k: r[k] for k in READING_FIELDS} for r in results if r['status'] == STATUS_OK]
+                idle_readings = [{k: r[k] for k in READING_FIELDS} for r in results if r.get('status') == STATUS_OK]
                 idle = [r['increment'] for r in idle_readings]
                 if len(idle) < N_MIN or len(idle) != count:
                     issues.append('insufficient or failed idle measurements')
@@ -2868,13 +2912,8 @@ def _cmd_env(args):
 
 def _read_ack(timeout=ACK_TIMEOUT):
     """Wait for the controller acknowledgement without orphaning a scope."""
-    try:
-        ready, _write, _error = select.select([sys.stdin], [], [], timeout)
-    except (OSError, ValueError):
-        return None
-    if not ready:
-        return None
-    return sys.stdin.readline(4)
+    line, _failure = RealScopeMeter._read_line_with_timeout(sys.stdin, timeout, limit=4)
+    return line
 
 
 def _cmd_scope_control(args):

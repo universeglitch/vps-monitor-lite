@@ -6,18 +6,19 @@ required to observe BLOCKED; measurement is exercised through the fake meter and
 the injectable fixture contract.
 """
 import copy
+import errno
 import inspect
 import io
 import itertools
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -67,6 +68,18 @@ def reading(op, delta, env):
     return {'unit': 'vps-bench-%032x.scope' % next(_units), 'op': op, 'status': rb.STATUS_OK,
             'pre_current': 1000, 'final_peak': 1000 + delta, 'increment': delta,
             'reset': 'applied', 'cleanup_issue': None, 'boundary': rb._boundary_digest(env['cgroup'])}
+
+
+def local_result(op, delta, env, *, unit=None):
+    row = reading(op, delta, env)
+    if unit is not None:
+        row['unit'] = unit
+    scope = copy.deepcopy(env['cgroup'])
+    scope['self_path'] = '/system.slice/' + row['unit']
+    scope['levels'][0].update(path=scope['self_path'], dir=scope['mount_point'] + scope['self_path'])
+    final = copy.deepcopy(scope)
+    final['levels'][0]['peak'] = max(scope['levels'][0]['peak'], row['final_peak'])
+    return dict(row, pid=os.getpid(), scope_envelope=scope, final_scope_envelope=final)
 
 
 def make_doc(env, op='install-panel', samples=(1000, 1010, 1020, 1005, 1015)):
@@ -389,8 +402,7 @@ class StatisticsTests(unittest.TestCase):
 
     def test_real_high_peak_remains_a_valid_conservative_sample(self):
         env = synthetic_env()
-        records = [dict(reading('login', value, env), scope_envelope=env['cgroup'])
-                   for value in (10, 10, 10, 10, 1000)]
+        records = [local_result('login', value, env) for value in (10, 10, 10, 10, 1000)]
         summary = rb.summarize_operation(records)
         self.assertEqual(summary['status'], rb.STATUS_OK)
         self.assertEqual(summary['samples'], [10, 10, 10, 10, 1000])
@@ -407,6 +419,37 @@ class AvailableSamplingTests(BenchBase):
         # The service leaf has 200 MB max and 1 MB current.  The application
         # limit is only a cap; it is not reduced by the root cgroup current.
         self.assertEqual(sample, 199000000)
+
+    def test_fresh_host_and_ancestor_margins_compete_at_each_boundary(self):
+        tree = self.tree()
+        base = '/sys/fs/cgroup/system.slice'
+        tree.put(base + '/memory.max', '90000000')
+        src = tree.source()
+        sample = rb.available_sampler(rb.read_envelope(src), src)
+        self.assertEqual(sample(), 85000000)
+        tree.put(base + '/memory.current', '60000000')
+        self.assertEqual(sample(), 30000000)
+        tree.put('/proc/meminfo', 'MemTotal: 2000000 kB\nMemAvailable: 8192 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n')
+        self.assertEqual(sample(), 8192 * 1024)
+
+    def test_unlimited_levels_do_not_consume_the_application_cap(self):
+        tree = self.tree()
+        tree.put('/sys/fs/cgroup' + rb.DEFAULT_SERVICE + '/memory.max', 'max')
+        tree.put('/sys/fs/cgroup/memory.current', str(2 * rb.RAM_LIMIT))
+        src = tree.source()
+        self.assertEqual(rb.available_sampler(rb.read_envelope(src), src)(), rb.RAM_LIMIT)
+
+    def test_exhaustion_unreadable_input_or_changed_limits_yield_no_sample(self):
+        leaf = '/sys/fs/cgroup' + rb.DEFAULT_SERVICE
+        for path, value in ((leaf + '/memory.current', '200000000'), (leaf + '/memory.current', '200000001'),
+                            (leaf + '/memory.current', 'bad'), ('/proc/meminfo', ''),
+                            ('/sys/fs/cgroup/system.slice/memory.max', '300000000')):
+            with self.subTest(path=path, value=value):
+                tree = self.tree()
+                src = tree.source()
+                sample = rb.available_sampler(rb.read_envelope(src), src)
+                tree.put(path, value)
+                self.assertIsNone(sample())
 
 
 # -------------------------------------------------------- cgroup envelopes ---
@@ -735,6 +778,19 @@ def incomplete_profile():
 
 
 class ProfileValidationTests(BenchBase):
+    def test_recomputed_fingerprint_cannot_hide_bad_scope_evidence(self):
+        original = complete_profile()
+        idle_unit = original['observations']['idle_readings'][0]['unit']
+        for key, value in (('unit', idle_unit), ('op', 'initialize'), ('boundary', 'f' * 64),
+                           ('reset', 'failed'), ('cleanup_issue', 'failed'), ('pre_current', True),
+                           ('final_peak', 999), ('increment', 4095)):
+            with self.subTest(key=key):
+                profile = copy.deepcopy(original)
+                profile['operations']['login']['readings'][0][key] = value
+                profile['fingerprint'] = rb.profile_fingerprint(profile)
+                with self.assertRaisesRegex(rb.BenchmarkError, 'login: repeated scope or inconsistent peak'):
+                    rb.loads_profile(rb.dumps_profile(profile))
+
     def test_complete_profile_roundtrips(self):
         raw = rb.dumps_profile(complete_profile())
         profile = rb.loads_profile(raw)
@@ -907,21 +963,18 @@ def _harness_fixture(op, capabilities=None):
 
 
 class _SessionHarness(BenchBase):
-    def build(self, missing=None, capabilities=None):
+    def build(self, missing=None, capabilities=None, sampler=None):
         env = synthetic_env()
         counter = itertools.count()
 
         def measured(op):
-            row = reading(op, (0, 4)[next(counter) % 2] if op == rb.IDLE_OP else 1000, env)
-            cg = copy.deepcopy(env['cgroup'])
-            cg['self_path'] = '/system.slice/' + row['unit']
-            cg['levels'][0].update(path=cg['self_path'], dir=cg['mount_point'] + cg['self_path'])
-            return dict(row, scope_envelope=cg)
+            return local_result(op, (0, 4)[next(counter) % 2] if op == rb.IDLE_OP else 1000, env)
 
         results = {op: measured for op in (*rb.LOCAL_OPS, rb.IDLE_OP) if op != missing}
         meter = rb.FakeMeter(results)
         pool = itertools.cycle([150000000, 149999000])
-        sampler = lambda: next(pool)
+        if sampler is None:
+            sampler = lambda: next(pool)
         session = rb.MeasurementSession(meter, sampler, capabilities or {}, samples=rb.N_MIN,
                                         service_envelope=env['cgroup'])
         with mock.patch.object(rb, 'build_fixture', _harness_fixture):
@@ -947,6 +1000,60 @@ class MeterDegradationTests(BenchBase):
         self.assertEqual(outcome['operations']['login']['status'], rb.STATUS_BLOCKED)
 
 
+class LocalEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.env = synthetic_env()
+        self.idle = [local_result(rb.IDLE_OP, 4, self.env) for _ in range(rb.N_MIN)]
+        self.login = [local_result('login', 1000, self.env) for _ in range(rb.N_MIN)]
+
+    def session(self):
+        rows = iter(self.idle + self.login)
+        meter = rb.FakeMeter({op: lambda op: next(rows) for op in (rb.IDLE_OP, 'login')})
+        session = rb.MeasurementSession(meter, lambda: 100000000, service_envelope=self.env['cgroup'])
+        with mock.patch.object(rb, 'build_fixture', _harness_fixture):
+            return session.run(local_ops=['login'])
+
+    def test_bad_final_evidence_excluded_from_summary_and_session(self):
+        original = self.login[0]
+        for fault in ('missing', 'unit', 'limit', 'ancestor event', 'missing events', 'peak', 'peak status'):
+            with self.subTest(fault=fault):
+                row = self.login[0] = copy.deepcopy(original)
+                final = row['final_scope_envelope']
+                if fault == 'missing':
+                    del row['final_scope_envelope']
+                elif fault == 'unit':
+                    row['final_scope_envelope'] = self.login[1]['final_scope_envelope']
+                elif fault == 'limit':
+                    final['levels'][1].update(max=50000000, max_unlimited=False)
+                elif fault == 'ancestor event':
+                    final['levels'][1]['events']['oom_kill'] += 1
+                elif fault == 'missing events':
+                    for key in ('scope_envelope', 'final_scope_envelope'):
+                        row[key]['levels'][0]['events'] = {}
+                elif fault == 'peak':
+                    final['levels'][0]['peak'] = row['final_peak'] - 1
+                else:
+                    final['levels'][0]['peak_status'] = 'error'
+                self.assertNotEqual(rb.summarize_operation(self.login)['status'], rb.STATUS_OK)
+                outcome = self.session()
+                self.assertNotIn('login', outcome['per_op'])
+                self.assertEqual(outcome['operations']['login']['samples'], [1000] * (rb.N_MIN - 1))
+                self.assertEqual(len(outcome['scope_envelopes']), 2 * rb.N_MIN - 1)
+
+    def test_reused_scope_cannot_count_twice_even_across_idle_and_business(self):
+        self.login[0] = self.login[1]
+        self.assertNotEqual(rb.summarize_operation(self.login)['status'], rb.STATUS_OK)
+        self.login[0] = local_result('login', 1000, self.env, unit=self.idle[-1]['unit'])
+        self.assertNotIn('login', self.session()['per_op'])
+
+    def test_missing_final_idle_evidence_does_not_stop_later_measurements(self):
+        del self.idle[0]['final_scope_envelope']
+        outcome = self.session()
+        self.assertEqual(outcome['idle'], [4] * (rb.N_MIN - 1))
+        self.assertIn('insufficient or failed idle measurements', outcome['issues'])
+        self.assertEqual(outcome['per_op']['login'], [1000] * rb.N_MIN)
+
+
 class OrchestrationTests(_SessionHarness):
     def externals(self):
         return {op: {'status': rb.STATUS_OK, 'samples': [2000] * 5, 'rejected': [],
@@ -970,6 +1077,19 @@ class OrchestrationTests(_SessionHarness):
         profile = rb.compose_profile(outcome, self.externals(), synthetic_env(),
                                      {'state': rb.EQUIVALENT, 'reasons': []})
         self.assertEqual(profile['status'], rb.STATUS_INCOMPLETE)
+        rb.validate_profile(profile)
+
+    def test_one_missing_available_boundary_forbids_complete(self):
+        count = 2 * rb.N_MIN * (1 + len(rb.LOCAL_OPS))
+        observations = [150000000] * count
+        observations[2 * rb.N_MIN + 1] = None
+        sampler = mock.Mock(side_effect=observations)
+        outcome = self.build(sampler=sampler)
+        self.assertEqual(sampler.call_count, count)
+        self.assertEqual(outcome['available'], [150000000] * (count - 1))
+        profile = rb.compose_profile(outcome, self.externals(), synthetic_env(), {'state': rb.EQUIVALENT})
+        self.assertEqual(profile['status'], rb.STATUS_INCOMPLETE)
+        self.assertIn('incomplete service available observations', profile['issues'])
         rb.validate_profile(profile)
 
     def test_non_equivalent_environment_forbids_complete(self):
@@ -1076,9 +1196,19 @@ class SafetyTests(BenchBase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn('PASS', proc.stdout)
 
-    def test_scope_control_stays_alive_until_ack(self):
-        source = inspect.getsource(rb._cmd_scope_control)
-        self.assertIn('_read_ack', source)
+    def test_scope_control_requires_ack_and_rejects_eof(self):
+        unit = 'vps-bench-' + 'a' * 32 + '.scope'
+        result = {'op': 'login', 'unit': unit, 'status': rb.STATUS_BLOCKED}
+        for message, expected in ((b'ACK\n', 0), (b'', 2), (b'AC', 2), (b'BAD\n', 2)):
+            with self.subTest(message=message):
+                reader, writer = os.pipe()
+                with os.fdopen(writer, 'wb') as stream:
+                    stream.write(message)
+                with os.fdopen(reader) as stream, mock.patch.object(sys, 'stdin', stream), \
+                        mock.patch.object(rb, 'run_scope_operation', return_value=result):
+                    code, out, _err = run_cli(['_scope-control', 'login', '--unit', unit])
+                self.assertEqual(code, expected)
+                self.assertEqual(rb.decode_result(out), result)
 
     def test_installer_measure_refused_on_host(self):
         meter = rb.RealScopeMeter(systemd_run='/nonexistent/systemd-run')
@@ -1149,36 +1279,110 @@ class MeasurementBoundaryTests(BenchBase):
 
     def test_preparation_cost_is_not_charged_to_the_increment(self):
         tree = self.tree()
-        reads = itertools.count(1)
+        leaf = 'sys/fs/cgroup' + rb.DEFAULT_SERVICE
+        fixture = mock.Mock()
 
-        def fake_read(source=None):
-            n = next(reads)
-            peak = 3000 if n >= 3 else 1000
-            return {'dir': '/sys/fs/cgroup' + rb.DEFAULT_SERVICE, 'current': 1000, 'peak': peak, 'peak_status': 'ok'}
+        def prepare():
+            tree.put(leaf + '/memory.current', '1500000')
+            tree.put(leaf + '/memory.peak', '1500000')
 
-        tree.put('sys/fs/cgroup' + rb.DEFAULT_SERVICE + '/memory.peak', '3000')
-        with mock.patch.object(rb, 'build_fixture', return_value=self._recorder([])), \
-                mock.patch.object(rb, 'read_self_memory', side_effect=fake_read):
+        def invoke(_prepared):
+            tree.put(leaf + '/memory.peak', '1502000')
+
+        fixture.prepare.side_effect = prepare
+        fixture.invoke.side_effect = invoke
+        with mock.patch.object(rb, 'build_fixture', return_value=fixture):
             result = rb.run_scope_operation('login', source=tree.source())
         self.assertEqual(result['status'], rb.STATUS_OK)
+        self.assertEqual(result['pre_current'], 1500000)
         self.assertEqual(result['increment'], 2000)
 
-    def test_reset_failure_invalidates_the_sample(self):
-        tree = self.tree()
+    def _reset_source(self):
+        unit = 'vps-bench-' + 'a' * 32 + '.scope'
+        path = '/system.slice/' + unit
+        tree = self.tree(self_path=path)
+        tree.put('/sys/fs/cgroup' + path + '/cgroup.procs', str(os.getpid()))
+        # Exercise the kernel-only reset branch, resolving every path inside the temporary tree.
+        return mock.Mock(wraps=tree.source(), root=Path('/')), unit
 
-        @contextmanager
-        def failed_window(source, directory):
-            fd = os.open(source._resolve(directory.rstrip('/') + '/memory.peak'), os.O_RDONLY)
-            try:
-                yield fd, 'failed'
-            finally:
-                os.close(fd)
+    def test_reset_failure_invalidates_the_sample(self):
+        src, unit = self._reset_source()
+        for failure in (OSError(errno.EIO, 'I/O error'), PermissionError(errno.EACCES, 'denied'), 0):
+            with self.subTest(failure=failure):
+                order = []
+                with mock.patch.object(rb, 'build_fixture', return_value=self._recorder(order)), \
+                        mock.patch.object(rb.os, 'write', side_effect=[failure]) as write:
+                    result = rb.run_scope_operation('login', source=src, unit=unit)
+                self.assertEqual(result['status'], rb.STATUS_BLOCKED, result.get('reason'))
+                self.assertIn('reset failed', result['reason'])
+                self.assertEqual(order, ['prepare', 'cleanup'])
+                with self.assertRaises(OSError):
+                    os.fstat(write.call_args.args[0])
+
+    def test_reset_uses_same_descriptor_peak_instead_of_lifetime_peak(self):
+        src, unit = self._reset_source()
+        with mock.patch.object(rb, 'build_fixture', return_value=self._recorder([])), \
+                mock.patch.object(rb.os, 'write', return_value=1) as write, \
+                mock.patch.object(rb.os, 'pread', return_value=b'1004096\n') as read:
+            result = rb.run_scope_operation('login', source=src, unit=unit)
+        self.assertEqual(result['status'], rb.STATUS_OK, result.get('reason'))
+        self.assertEqual(read.call_args.args[0], write.call_args.args[0])
+        self.assertEqual(result['reset'], 'applied')
+        self.assertEqual(result['pre_current'], 1000000)
+        self.assertEqual(result['final_peak'], 1004096)
+        self.assertEqual(result['increment'], 4096)
+        self.assertEqual(result['final_scope_envelope']['levels'][0]['peak'], 1200000)
+
+    def test_explicitly_unsupported_reset_retains_conservative_peak(self):
+        src, unit = self._reset_source()
+        with mock.patch.object(rb, 'build_fixture', return_value=self._recorder([])), \
+                mock.patch.object(rb.os, 'write', side_effect=OSError(errno.EINVAL, 'unsupported')):
+            result = rb.run_scope_operation('login', source=src, unit=unit)
+        self.assertEqual(result['status'], rb.STATUS_OK, result.get('reason'))
+        self.assertEqual(result['reset'], 'unsupported')
+        self.assertEqual(result['increment'], 200000)
+
+    def test_read_only_fallback_never_writes_to_read_only_descriptor(self):
+        src, unit = self._reset_source()
+        real_open = os.open
+
+        def readonly(path, flags):
+            if flags & os.O_RDWR:
+                raise OSError(errno.EROFS, 'read only')
+            return real_open(path, flags)
 
         with mock.patch.object(rb, 'build_fixture', return_value=self._recorder([])), \
-                mock.patch.object(rb, '_peak_window', failed_window):
-            result = rb.run_scope_operation('login', source=tree.source())
-        self.assertEqual(result['status'], rb.STATUS_BLOCKED)
-        self.assertIn('reset failed', result['reason'])
+                mock.patch.object(rb.os, 'open', side_effect=readonly), mock.patch.object(rb.os, 'write') as write:
+            result = rb.run_scope_operation('login', source=src, unit=unit)
+        write.assert_not_called()
+        self.assertEqual(result['status'], rb.STATUS_OK, result.get('reason'))
+        self.assertEqual(result['reset'], 'unsupported')
+
+    def test_descriptor_peak_must_agree_with_pre_current_and_lifetime_peak(self):
+        tree = self.tree()
+        for peak in (b'999999', b'1100000', b'1200001', b'bad', OSError(errno.EIO, 'I/O error')):
+            with self.subTest(peak=peak), mock.patch.object(rb.os, 'pread', side_effect=[peak]), \
+                    mock.patch.object(rb, 'build_fixture', return_value=self._recorder([])):
+                result = rb.run_scope_operation('login', source=tree.source())
+                self.assertEqual(result['status'], rb.STATUS_BLOCKED)
+                self.assertNotIn('increment', result)
+
+    def test_pressure_or_oom_during_operation_blocks_sample_and_cleans_up(self):
+        for path, event in ((rb.DEFAULT_SERVICE, 'high'), ('/system.slice', 'oom_kill')):
+            with self.subTest(path=path, event=event):
+                tree = self.tree()
+                fixture = mock.Mock()
+
+                def pressure(_prepared):
+                    tree.put('/sys/fs/cgroup' + path + '/memory.events',
+                             DEFAULT_EVENTS.replace(event + ' 0', event + ' 1'))
+
+                fixture.invoke.side_effect = pressure
+                with mock.patch.object(rb, 'build_fixture', return_value=fixture):
+                    result = rb.run_scope_operation('login', source=tree.source())
+                self.assertEqual(result['status'], rb.STATUS_BLOCKED)
+                self.assertNotIn('increment', result)
+                fixture.cleanup.assert_called_once_with(fixture.prepare.return_value)
 
 
 class FixtureCleanupTests(BenchBase):
@@ -1498,54 +1702,44 @@ class CapabilityTrustTests(BenchBase):
 
 # ------------------------------------------------------ scope timeout (P1-2) --
 
-class _BlockingStream:
-    def readline(self, size=-1):
-        time.sleep(30)
-        return ''
-
-
-class _FakeScopeProc:
-    def __init__(self):
-        self.stdin = io.StringIO()
-        self.stdout = _BlockingStream()
-        self.stderr = io.StringIO()
-        self.killed = False
-
-    def poll(self):
-        return -9 if self.killed else None
-
-    def kill(self):
-        self.killed = True
-
-    def wait(self, timeout=None):
-        return 0
-
-
 class ScopeTimeoutTests(BenchBase):
+    def test_partial_ack_times_out_even_while_writer_is_open(self):
+        # A second process bounds a regression where readline waits forever after select.
+        code = (
+            'import os, sys, resource_benchmark as rb\n'
+            'reader, writer = os.pipe()\n'
+            'sys.stdin = os.fdopen(reader)\n'
+            'os.write(writer, b"AC")\n'
+            'sys.exit(0 if rb._read_ack(0.05) is None else 1)\n'
+        )
+        python = [sys.executable] + ['-O'] * sys.flags.optimize
+        proc = subprocess.run([*python, '-c', code], cwd=REPO, timeout=3, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_blocking_readline_times_out(self):
         read_end, write_end = os.pipe()
         stream = os.fdopen(read_end, 'r')
         try:
             line, failure = rb.RealScopeMeter._read_line_with_timeout(stream, 0.2)
         finally:
-            # Close the write end so the helper reader thread sees EOF, then
-            # close our handle to the read end so no descriptor is leaked.
             os.close(write_end)
             stream.close()
         self.assertIsNone(line)
         self.assertEqual(failure, 'timeout')
 
     def test_measure_times_out_and_reaps_the_scope(self):
-        captured = {}
-
-        def fake_popen(argv, **kwargs):
-            captured['proc'] = _FakeScopeProc()
-            return captured['proc']
-
-        meter = rb.RealScopeMeter(systemd_run='/bin/echo', timeout=1, popen=fake_popen)
-        with self.assertRaises(rb.Blocked):
-            meter.measure('login')
-        self.assertTrue(captured['proc'].killed)
+        reader, writer = os.pipe()
+        with os.fdopen(reader) as stream, os.fdopen(writer, 'wb', buffering=0) as sender:
+            sender.write(b'RESULT {')
+            proc = mock.Mock(stdin=io.StringIO(), stdout=stream)
+            proc.poll.return_value = None
+            proc.kill.side_effect = sender.close
+            meter = rb.RealScopeMeter(timeout=0.05, popen=mock.Mock(return_value=proc))
+            with self.assertRaisesRegex(rb.Blocked, 'timeout'):
+                meter.measure('login')
+            proc.kill.assert_called_once()
+            proc.wait.assert_called_once()
+            self.assertTrue(stream.closed)
 
     def test_scope_argv_uses_unique_systemd_scope_units(self):
         first = rb.build_scope_argv('/usr/bin/systemd-run', 'login')
@@ -1565,6 +1759,99 @@ class ScopeTimeoutTests(BenchBase):
         with mock.patch.object(meter, '_systemd_state', side_effect=lambda unit: next(states)), \
                 mock.patch.object(rb.time, 'sleep'):
             meter._confirm_scope_stopped('vps-bench-' + 'a' * 32 + '.scope', timeout=1)
+        self.assertEqual(list(states), [])
+
+    def test_unknown_or_contradictory_state_is_not_shutdown_proof(self):
+        meter = rb.RealScopeMeter()
+        for state in ({'LoadState': 'loaded'}, {'LoadState': 'loaded', 'ActiveState': 'active'},
+                      {'LoadState': 'loaded', 'ActiveState': 'reloading'},
+                      {'LoadState': 'loaded', 'ActiveState': 'unknown'},
+                      {'LoadState': 'not-found', 'ActiveState': 'active'},
+                      {'LoadState': 'loaded', 'ActiveState': 'inactive', 'MainPID': '42'}):
+            with self.subTest(state=state), mock.patch.object(meter, '_systemd_state', return_value=state):
+                with self.assertRaises(rb.Blocked):
+                    meter._confirm_scope_stopped('vps-bench-' + 'a' * 32 + '.scope', timeout=0)
+
+
+class ScopeLifecycleTests(BenchBase):
+    def setUp(self):
+        super().setUp()
+        self.unit = 'vps-bench-' + 'b' * 32 + '.scope'
+        self.path = '/system.slice/' + self.unit
+        self.tree_data = self.tree(self_path=self.path)
+        self.tree_data.put('/sys/fs/cgroup' + self.path + '/cgroup.procs', str(os.getpid()))
+        self.tree_data.put('/proc/%d/cgroup' % os.getpid(), '0::' + self.path + '\n')
+        src = self.tree_data.source()
+        self.tree_data.scope(rb.DEFAULT_SERVICE)
+        self.meter = rb.RealScopeMeter(service_envelope=rb.read_envelope(src, rb.DEFAULT_SERVICE))
+        with mock.patch.object(rb, 'build_fixture', _harness_fixture):
+            self.result = rb.run_scope_operation('login', source=src, unit=self.unit)
+        self.assertEqual(self.result['status'], rb.STATUS_OK, self.result.get('reason'))
+        self.proc = mock.Mock(stdout=self.enterContext(tempfile.TemporaryFile(mode='w+')))
+        self.proc.poll.return_value = None
+        self.proc.wait.return_value = 0
+        self.enterContext(mock.patch.object(rp, 'Source', return_value=src))
+        self.enterContext(mock.patch.object(rb.secrets, 'token_hex', return_value='b' * 32))
+        self.enterContext(mock.patch.object(rb.os, 'access', return_value=True))
+        self.launch = self.enterContext(mock.patch.object(subprocess, 'Popen', return_value=self.proc))
+        self.systemctl = self.enterContext(mock.patch.object(subprocess, 'run'))
+        self.systemctl.return_value = subprocess.CompletedProcess([], 0, b'LoadState=not-found\n')
+
+    def measure(self):
+        self.proc.stdout.write(rb.encode_result(self.result))
+        self.proc.stdout.seek(0)
+        return self.meter.measure('login')
+
+    def actions(self):
+        return [call.args[0][:3] for call in self.systemctl.call_args_list]
+
+    def test_ack_and_shutdown_confirmation_required_for_success(self):
+        self.assertEqual(self.measure(), self.result)
+        self.assertIn('--unit=' + self.unit, self.launch.call_args.args[0])
+        self.proc.stdin.write.assert_called_once_with('ACK\n')
+        self.proc.stdin.flush.assert_called_once()
+        self.proc.wait.assert_called_once()
+        self.assertEqual(self.actions(), [[rb.SYSTEMCTL, 'show', self.unit]])
+
+    def test_bad_final_scope_is_stopped_without_ack(self):
+        self.result['final_scope_envelope']['levels'][1]['events']['high'] += 1
+        with self.assertRaises(rb.Blocked):
+            self.measure()
+        self.proc.stdin.write.assert_not_called()
+        self.proc.kill.assert_called_once()
+        self.assertEqual(self.actions(), [[rb.SYSTEMCTL, command, self.unit] for command in ('stop', 'show')])
+
+    def test_kernel_evidence_rechecked_before_ack(self):
+        leaf = '/sys/fs/cgroup' + self.path
+        for path, data in ((leaf + '/cgroup.procs', '%d\n42' % os.getpid()),
+                           ('/proc/%d/cgroup' % os.getpid(), '0::/other'),
+                           (leaf + '/memory.peak', '1100000'),
+                           ('/sys/fs/cgroup/system.slice/memory.events', DEFAULT_EVENTS.replace('oom 0', 'oom 1'))):
+            with self.subTest(path=path):
+                target = self.tree_data.root / path.lstrip('/')
+                original = target.read_text()
+                target.write_text(data)
+                try:
+                    with self.assertRaises(rb.Blocked):
+                        self.meter._confirm_result(self.result, self.unit, 'login')
+                finally:
+                    target.write_text(original)
+
+    def test_failed_shutdown_check_discards_result_stops_then_rechecks(self):
+        self.proc.poll.return_value = 0
+        self.systemctl.side_effect = [subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0),
+                                      subprocess.CompletedProcess([], 0, b'LoadState=loaded\nActiveState=inactive\n')]
+        with self.assertRaisesRegex(rb.Blocked, 'cannot inspect'):
+            self.measure()
+        self.assertEqual(self.actions(), [[rb.SYSTEMCTL, cmd, self.unit] for cmd in ('show', 'stop', 'show')])
+
+    def test_stop_timeout_still_checks_remaining_scope_state(self):
+        self.proc.wait.return_value = 2
+        self.systemctl.side_effect = [subprocess.TimeoutExpired('stop', 15),
+                                      subprocess.CompletedProcess([], 0, b'LoadState=not-found\n')]
+        with self.assertRaises(rb.Blocked):
+            self.measure()
+        self.assertEqual(self.actions(), [[rb.SYSTEMCTL, cmd, self.unit] for cmd in ('stop', 'show')])
 
 
 # ------------------------------------------- controller chain leaf/ancestor ---
@@ -1788,6 +2075,27 @@ class CandidatePathTests(BenchBase):
 
 # ------------------------------ commit-uncertain write-ahead log (P0-4) ------
 
+def _interrupt_profile_install(path, stage):
+    """Child process only: exit inside a real install, without unwinding the writer."""
+    writer = rb.ProfileWriter(path)
+    candidate = Path(writer.candidate_path()).read_bytes()
+    replace = os.replace
+    stop_at = {'guard': writer.guard_path, 'backup': writer.backup_path, 'formal': writer.path}.get(stage)
+
+    def interrupt_rename(src, dst):
+        replace(src, dst)
+        if dst == stop_at:
+            os._exit(17)  # rename visible, before the directory fsync
+
+    if stage == 'journal':
+        # The backup is the first write after WAL sync and read-back.
+        writer._write_file = lambda *args: os._exit(17)
+    with mock.patch.object(rb, 'capture_environment', return_value=synthetic_env()), \
+            mock.patch.object(rb.os, 'replace', side_effect=interrupt_rename):
+        result = writer.install(candidate, force=True, confirmed=True)
+    raise RuntimeError('interruption point not reached: ' + str(result['reasons']))
+
+
 class CommitRecoveryTests(WriterBase):
     """The write-ahead journal must be durable before the formal file changes.
 
@@ -1800,8 +2108,8 @@ class CommitRecoveryTests(WriterBase):
     def writer(self):
         return rb.ProfileWriter(os.path.join(self.dir, 'resource-profile.json'))
 
-    def complete(self):
-        return rb.dumps_profile(complete_profile())
+    def complete(self, reserve=1024):
+        return rb.dumps_profile(complete_profile(reserve=reserve))
 
     # --- the journal is durable before the formal change ----------------------
 
@@ -1818,17 +2126,18 @@ class CommitRecoveryTests(WriterBase):
         again, reason = writer._persist_journal(payload, exclusive=True)
         self.assertFalse(again)
         self.assertIn('already exists', reason)
-        self.assertTrue(writer._clear_journal(payload))
+        self.assertTrue(writer.recheck()['released'])
         self.assertFalse(os.path.exists(writer.journal_path))
 
     def test_journal_creation_failure_stops_before_the_formal_change(self):
         writer = self.writer()
-        with mock.patch.object(rb.os, 'open', side_effect=_fail_open_for(rb.UNCERTAIN_SUFFIX)):
+        with mock.patch.object(rb.os, 'open', side_effect=_fail_open_for(writer.journal_temp_path)):
             result = writer.install(self.complete(), confirmed=True)
         self.assertEqual(result['state'], rb.COMMIT_UNCERTAIN)
+        self.assertEqual(self.writer()._journal_status(), 'missing journal')
         self.assertFalse(os.path.exists(writer.path))
 
-    def test_journal_file_fsync_failure_stops_before_the_formal_change(self):
+    def test_guard_file_fsync_failure_stops_before_the_formal_change(self):
         writer = self.writer()
         with mock.patch.object(rb, '_fsync_fd', side_effect=OSError('fsync failed')):
             result = writer.install(self.complete(), confirmed=True)
@@ -1844,7 +2153,7 @@ class CommitRecoveryTests(WriterBase):
         self.assertFalse(os.path.exists(writer.path))
         self.assertTrue(writer.uncertain)  # clearing the journal is not proven either
 
-    def test_journal_write_failure_stops_before_any_marker_or_formal(self):
+    def test_guard_write_failure_stops_before_any_marker_or_formal(self):
         writer = self.writer()
         with mock.patch.object(rb.os, 'write', side_effect=OSError('write refused')):
             result = writer.install(self.complete(), confirmed=True)
@@ -1853,37 +2162,90 @@ class CommitRecoveryTests(WriterBase):
         self.assertFalse(os.path.exists(writer.journal_path))
         self.assertFalse(os.path.exists(writer.guard_path))
 
+    def test_journal_write_and_fsync_failures_keep_the_guard(self):
+        for operation in ('write', 'fsync'):
+            with self.subTest(operation=operation):
+                writer = rb.ProfileWriter(os.path.join(self.dir, operation + '.json'))
+                real = getattr(os, operation)
+
+                def fail_journal(fd, *args):
+                    if os.path.exists(writer.journal_temp_path):
+                        self.assertTrue(os.path.samestat(os.stat(writer.journal_temp_path), os.fstat(fd)))
+                        raise OSError('journal ' + operation + ' refused')
+                    return real(fd, *args)
+
+                with mock.patch.object(rb.os, operation, side_effect=fail_journal):
+                    result = writer.install(self.complete(), confirmed=True)
+                self.assertEqual(result['state'], rb.COMMIT_UNCERTAIN)
+                self.assertIn('journal ' + operation + ' refused', result['reasons'][0])
+                self.assertFalse(os.path.exists(writer.path))
+                self.assertFalse(os.path.exists(writer.journal_temp_path))
+                state = rb.ProfileWriter(writer.path).recheck()
+                self.assertEqual(state['marker'], 'missing journal')
+                self.assertTrue(state['uncertain'])
+                self.assertFalse(state['released'])
+
     def test_journal_replace_failure_is_uncertain_and_formal_untouched(self):
         writer = self.writer()
-        with mock.patch.object(rb.os, 'replace', side_effect=_fail_replace_for(rb.UNCERTAIN_SUFFIX + '.tmp')):
-            result = writer.install(self.complete(), confirmed=True)
+        old = self.complete()
+        Path(writer.path).write_bytes(old)
+        with mock.patch.object(rb.os, 'replace', side_effect=_fail_replace_for(writer.journal_path)):
+            result = writer.install(self.complete(), force=True, confirmed=True)
         self.assertEqual(result['state'], rb.COMMIT_UNCERTAIN)
-        self.assertFalse(os.path.exists(writer.path))
-        self.assertTrue(writer.uncertain)
+        self.assertEqual(Path(writer.path).read_bytes(), old)
+        self.assertFalse(os.path.exists(writer.backup_path))
+        self.assertEqual(self.writer()._journal_status(), 'missing journal')
 
     def test_formal_write_failure_clears_a_known_old_transaction(self):
         writer = self.writer()
-        with mock.patch.object(rb, '_atomic_write', side_effect=OSError('formal write refused')):
-            result = writer.install(self.complete(), confirmed=True)
+        raw = self.complete()
+        with mock.patch.object(rb.os, 'fdopen') as opened:
+            handle = opened.return_value.__enter__.return_value
+            handle.write.side_effect = OSError('formal write refused')
+            result = writer.install(raw, confirmed=True)
+        handle.write.assert_called_once_with(raw)
         self.assertEqual(result['state'], rb.ABORTED)
-        self.assertFalse(os.path.exists(writer.path))
-        self.assertFalse(os.path.exists(writer.journal_path))
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_formal_file_fsync_failure_aborts_before_rename(self):
+        writer = self.writer()
+        raw = self.complete()
+        fsync = os.fsync
+
+        def fail_formal(fd):
+            if stat.S_ISREG(os.fstat(fd).st_mode) and os.path.exists(writer.journal_path):
+                self.assertEqual(os.fstat(fd).st_size, len(raw))
+                self.assertEqual(writer._journal_status(), 'ok')
+                raise OSError('formal file fsync refused')
+            return fsync(fd)
+
+        with mock.patch.object(rb.os, 'fsync', side_effect=fail_formal):
+            result = writer.install(raw, confirmed=True)
+        self.assertEqual(result['state'], rb.ABORTED)
+        self.assertIn('formal write failed', result['reasons'][0])
+        self.assertEqual(os.listdir(self.dir), [])
 
     # --- a formal replace that cannot be proven enters COMMIT_UNCERTAIN --------
 
     def test_formal_replace_failure_aborts_and_clears_the_journal(self):
         writer = self.writer()
-        with mock.patch.object(rb.os, 'replace', side_effect=OSError('replace refused')):
-            result = writer.install(self.complete(), confirmed=True)
+        old = self.complete()
+        Path(writer.path).write_bytes(old)
+        with mock.patch.object(rb.os, 'replace', side_effect=_fail_replace_for(writer.path)):
+            result = writer.install(self.complete(), force=True, confirmed=True)
         self.assertEqual(result['state'], rb.ABORTED)
-        self.assertFalse(os.path.exists(writer.path))
-        self.assertFalse(os.path.exists(writer.journal_path))
+        self.assertIn('formal write failed', result['reasons'][0])
+        self.assertEqual(Path(writer.path).read_bytes(), old)
+        self.assertEqual(Path(writer.backup_path).read_bytes(), old)
+        self.assertFalse(self.writer().uncertain)
 
     def test_formal_directory_fsync_failure_is_commit_uncertain(self):
         writer = self.writer()
+        raw = self.complete()
         with mock.patch.object(rb, '_fsync_dir', side_effect=_fail_fsync_dir_on(2)):
-            result = writer.install(self.complete(), confirmed=True)
+            result = writer.install(raw, confirmed=True)
         self.assertEqual(result['state'], rb.COMMIT_UNCERTAIN)
+        self.assertEqual(Path(writer.path).read_bytes(), raw)
         self.assertTrue(os.path.exists(writer.journal_path))
         self.assertTrue(writer.uncertain)
 
@@ -2002,6 +2364,80 @@ class CommitRecoveryTests(WriterBase):
         self.assertFalse(state['released'])
         self.assertTrue(state['uncertain'])
 
+    def test_external_change_during_temp_file_fsync_is_not_overwritten(self):
+        old, external = self.complete(2048), self.complete(4096)
+        fsync = os.fsync
+        for target in ('backup_path', 'path'):
+            with self.subTest(target=target):
+                writer = rb.ProfileWriter(os.path.join(self.dir, target + '.json'))
+                if target == 'backup_path':
+                    Path(writer.path).write_bytes(old)
+                changed = Path(getattr(writer, target))
+
+                def sync_then_change(fd):
+                    fsync(fd)
+                    # First staged data file after the WAL, just before rename.
+                    if (stat.S_ISREG(os.fstat(fd).st_mode) and os.path.exists(writer.journal_path)
+                            and not changed.exists()):
+                        changed.write_bytes(external)
+
+                with mock.patch.object(rb.os, 'fsync', side_effect=sync_then_change):
+                    result = writer.install(self.complete(), force=True, confirmed=True)
+                self.assertEqual(result['state'], rb.COMMIT_UNCERTAIN)
+                self.assertEqual(changed.read_bytes(), external)
+                self.assertFalse(rb.ProfileWriter(writer.path).recheck()['released'])
+                if target == 'backup_path':
+                    self.assertEqual(Path(writer.path).read_bytes(), old)
+
+    def test_failed_replace_with_external_change_retains_the_transaction(self):
+        external = self.complete(4096)
+        replace = os.replace
+        for target in ('backup_path', 'path'):
+            with self.subTest(target=target):
+                writer = rb.ProfileWriter(os.path.join(self.dir, target + '.json'))
+                Path(writer.path).write_bytes(self.complete(2048))
+                changed = getattr(writer, target)
+
+                def fail_replace(src, dst):
+                    if dst == changed:
+                        Path(changed).write_bytes(external)
+                        raise OSError('replace failed after external change')
+                    return replace(src, dst)
+
+                with mock.patch.object(rb.os, 'replace', side_effect=fail_replace):
+                    result = writer.install(self.complete(), force=True, confirmed=True)
+                self.assertEqual(result['state'], rb.COMMIT_UNCERTAIN)
+                fresh = rb.ProfileWriter(writer.path)
+                state = fresh.recheck()
+                self.assertEqual(state['marker'], 'ok')
+                self.assertTrue(state['pair_valid'])
+                self.assertFalse(state['released'])
+                blocked = fresh.install(self.complete(), force=True, confirmed=True)
+                self.assertEqual(blocked['state'], rb.COMMIT_UNCERTAIN)
+                self.assertEqual(Path(changed).read_bytes(), external)
+
+    def test_recheck_detects_backup_change_during_directory_fsync(self):
+        writer = self.writer()
+        old, candidate, external = self.complete(2048), self.complete(), self.complete(4096)
+        Path(writer.path).write_bytes(candidate)
+        Path(writer.backup_path).write_bytes(old)
+        intent = writer._journal_payload('commit in progress', rb._sha256(candidate), old)
+        persisted, detail = writer._persist_journal(intent, exclusive=True)
+        self.assertTrue(persisted, detail)
+        fsync = rb._fsync_dir
+
+        def sync_then_change(directory):
+            fsync(directory)
+            Path(writer.backup_path).write_bytes(external)
+
+        with mock.patch.object(rb, '_fsync_dir', side_effect=sync_then_change):
+            state = writer.recheck()
+        self.assertFalse(state['released'])
+        self.assertTrue(state['uncertain'])
+        self.assertNotIn('outcome', state)
+        self.assertEqual(Path(writer.backup_path).read_bytes(), external)
+        self.assertFalse(self.writer().recheck()['released'])
+
     def test_unreadable_journal_is_fail_closed(self):
         writer = self.writer()
         Path(writer.journal_path).write_bytes(b'{}')
@@ -2013,6 +2449,59 @@ class CommitRecoveryTests(WriterBase):
         self.assertFalse(state['released'])
 
     # --- cross-process recovery -----------------------------------------------
+
+    def run_child(self, *args, expected=0):
+        python = [sys.executable] + ['-O'] * sys.flags.optimize
+        proc = subprocess.run(python + list(args), cwd=REPO, capture_output=True,
+                              text=True, timeout=20)
+        self.assertEqual(proc.returncode, expected, proc.stderr or proc.stdout[:500])
+        return json.loads(proc.stdout) if proc.stdout else None
+
+    def test_interrupted_install_and_recovery_in_independent_processes(self):
+        old, backup, candidate = self.complete(2048), self.complete(4096), self.complete()
+        interrupt = ('import sys; from tests.test_resource_benchmark import _interrupt_profile_install; '
+                     '_interrupt_profile_install(*sys.argv[1:])')
+        for stage, outcome, formal_bytes, backup_bytes in (
+                ('guard', None, old, backup),
+                ('journal', rb.ABORTED, old, backup),
+                ('backup', rb.ABORTED, old, old),
+                ('formal', rb.COMMITTED, candidate, old)):
+            with self.subTest(stage=stage):
+                writer = rb.ProfileWriter(os.path.join(self.dir, stage + '.json'))
+                formal, saved = Path(writer.path), Path(writer.backup_path)
+                guard, journal = Path(writer.guard_path), Path(writer.journal_path)
+                formal.write_bytes(old)
+                saved.write_bytes(backup)
+                Path(writer.candidate_path()).write_bytes(candidate)
+                self.run_child('-c', interrupt, writer.path, stage, expected=17)
+                self.assertEqual((formal.read_bytes(), saved.read_bytes()), (formal_bytes, backup_bytes))
+                self.assertTrue(guard.exists())
+                self.assertEqual(journal.exists(), outcome is not None)
+
+                # No environment mocks in any subsequent process. The gate must
+                # reject --force before it even attempts live environment checks.
+                blocked = self.run_child('-m', 'resource_benchmark', 'install', '--profile', writer.path,
+                                         '--candidate', writer.candidate_path(), '--force', '--yes', expected=2)
+                self.assertEqual(blocked['state'], rb.COMMIT_UNCERTAIN)
+                recheck = ('-m', 'resource_benchmark', 'recheck', '--profile', writer.path)
+                if outcome is None:
+                    state = self.run_child(*recheck, expected=2)
+                    self.assertEqual(state['marker'], 'missing journal')
+                    self.assertFalse(state['released'])
+                    self.assertTrue(state['uncertain'])
+                    self.assertTrue(guard.exists())
+                else:
+                    state = self.run_child(*recheck)
+                    self.assertEqual(state['outcome'], outcome)
+                    self.assertTrue(state['released'])
+                    self.assertFalse(state['uncertain'])
+                    self.assertFalse(guard.exists())
+                    self.assertFalse(journal.exists())
+                    again = self.run_child(*recheck)
+                    self.assertFalse(again['released'])
+                    self.assertFalse(again['uncertain'])
+                    self.assertEqual(again['marker'], 'absent')
+                self.assertEqual((formal.read_bytes(), saved.read_bytes()), (formal_bytes, backup_bytes))
 
     def test_uncertain_state_survives_writer_recreation(self):
         first = self.writer()
@@ -2039,14 +2528,7 @@ class CommitRecoveryTests(WriterBase):
         payload = writer._journal_payload('commit in progress', transaction=rb._sha256(raw))
         persisted, detail = writer._persist_journal(payload, exclusive=True)
         self.assertTrue(persisted, detail)
-        code = ('import json, sys; from resource_benchmark import ProfileWriter; '
-                'print(json.dumps(ProfileWriter(sys.argv[1]).recheck()))')
-        environment = os.environ.copy()
-        environment['PYTHONPATH'] = str(REPO) + os.pathsep + environment.get('PYTHONPATH', '')
-        proc = subprocess.run([sys.executable, '-c', code, writer.path], cwd=REPO,
-                              env=environment, capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        state = json.loads(proc.stdout)
+        state = self.run_child('-m', 'resource_benchmark', 'recheck', '--profile', writer.path)
         self.assertTrue(state['released'])
         self.assertFalse(state['uncertain'])
         self.assertFalse(os.path.exists(writer.journal_path))
@@ -2059,12 +2541,8 @@ class CommitRecoveryTests(WriterBase):
             "p = w._journal_payload('commit in progress', transaction='" + 'a' * 64 + "'); "
             'ok, _ = w._persist_journal(p, exclusive=True); os._exit(17 if ok else 18)'
         )
-        environment = os.environ.copy()
-        environment['PYTHONPATH'] = str(REPO) + os.pathsep + environment.get('PYTHONPATH', '')
-        proc = subprocess.run([sys.executable, '-c', code, writer.path], cwd=REPO,
-                              env=environment, capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 17, proc.stderr)
-        state = self.writer().recheck()
+        self.run_child('-c', code, writer.path, expected=17)
+        state = self.run_child('-m', 'resource_benchmark', 'recheck', '--profile', writer.path)
         self.assertEqual(state['marker'], 'ok')
         self.assertTrue(state['released'])
         self.assertEqual(state.get('outcome'), rb.ABORTED)
@@ -2104,7 +2582,7 @@ class CommitRecoveryTests(WriterBase):
 
     def test_mark_uncertain_journal_failure_is_fail_closed(self):
         writer = self.writer()
-        with mock.patch.object(rb.os, 'open', side_effect=_fail_open_for(rb.UNCERTAIN_SUFFIX)):
+        with mock.patch.object(rb.os, 'open', side_effect=_fail_open_for(writer.journal_temp_path)):
             result = writer.mark_uncertain('journal could not be created')
         self.assertEqual(result['state'], rb.COMMIT_UNCERTAIN)
         self.assertFalse(result['marker_persisted'])

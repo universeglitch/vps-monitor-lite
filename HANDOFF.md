@@ -3,14 +3,13 @@
 ## 工作区与权限状态
 
 - 工作区：`/workspace/vps-monitor-lite-stage-c`
-- 分支：`fix/resource-profile-stage-c`
-- HEAD：`e862ba87ddd016b52e0665c57a662cc11362d0ab`
-- HEAD 以审计基线为祖先。
-- 原工作区 `/workspace/vps-monitor-lite` 仍在独立分支，未被本次修改触碰。
-- 未执行 commit、push、merge、rebase、reset、stash 或删除工作区。
-- 当前目标修改仍全部保留为未提交 diff。
+- 分支：`main`；GitHub：`universeglitch/vps-monitor-lite`。本次回归与提交基线为 `4880b66357f51236d4ff91f9a05aff16b46bbf6f`，由 `34af01e` 快进到远端已有的 `4880b66`（仅 `LICENSE` → `LI`）。
+- 之前的 Stage C 修改已按用户要求提交并推送；原远程 main 已备份到 `bak1230`（`6d3d01b`）。清理 Trae 分支后，原工作区 `/workspace/vps-monitor-lite` 停留在 `c1a8c7d`（detached HEAD）。
+- 本轮完成阶段 B 全量回归。用户本次授权在回归后将下列三个文件一并提交并推送至 GitHub `main`。下次以 `git log -1 --oneline` 和 `git ls-remote origin refs/heads/main` 核对最新状态。
+- `README.md` 是既有的本地修改，保留在工作区，不纳入本次提交。原先 `D LICENSE` 已与远端变更一致，`LI` 来自远端基线。
+- 工作节奏：每会话完成一个可独立验证的子任务即停。调用、助手轮数或上下文任一达到上限的 75% 时，先完成当前验证，更新本文件并提醒用户新开会话。
 
-## 已修改文件
+## Stage C 提交范围（相对 `4880b66`）
 
 - `resource_benchmark.py`
 - `tests/test_resource_benchmark.py`
@@ -50,6 +49,19 @@
 - candidate 冲突检查覆盖正式文件、backup、journal、guard 及其临时文件。
 - journal 已存在或部分持久化时返回 `COMMIT_UNCERTAIN`，不允许继续写入。
 
+### 故障注入与跨进程恢复（已完成）
+
+- 修正故障注入目标：原先部分用例实际命中 guard、journal 回读或首次 rename。现在分别覆盖 guard 与 journal 的写入/文件 fsync、journal 临时文件创建及替换、formal 写入/文件 fsync/替换/目录 fsync，并核对文件内容与残留标记。
+- 新用例复现了外部变更被覆盖、替换失败误清 WAL 和 recheck 同步期间误解除阻塞。`ProfileWriter` 现在在临时文件完成 fsync 后、每次替换前，以及清除 WAL 前复核日志和该阶段应有的 formal/backup 摘要；不匹配保留阻塞，只有日志持久清除后才报告恢复 `outcome`。
+- 在测试临时目录内，独立写入进程使用合成服务环境调用真实 `install()`，以 `os._exit(17)` 在四个时点中断。分别用新解释器执行 CLI `install --force --yes`（均返回 `COMMIT_UNCERTAIN`）及 `recheck`。仅 guard 已替换时维持阻塞；WAL 已持久化、backup 已替换时均判 `ABORTED`；formal 已替换时判 `COMMITTED`。可解除的三种状态均验证重复恢复幂等、文件字节与标记清理。
+
+### 测量证据（已完成）
+
+- `AvailableSamplingTests` 验证逐次读取主机及祖先余量、无限制层级下的应用 cap，以及余量耗尽、读数损坏和限制变化时拒绝采样。完整模拟会话中缺一个 available 边界即为 `incomplete`。
+- 复现并修正 reset 短写误当 `unsupported`、只读回退后尝试写入和 reset 失败后仍执行业务。失败时先阻塞并清理 fixture；增量使用同一 descriptor 的 `pread`，另行打开读出的生命周期峰值用于一致性检查。测试将窗口峰值设为 1,004,096、生命周期峰值设为 1,200,000，确认从 1,000,000 的基线得到 4,096 字节增量。
+- `RealScopeMeter`、`MeasurementSession` 和本地汇总在精简记录前检查起止 scope、事件、峰值、unit、PID 与边界证据。ACK 前独立核对内核读数；缺结束证据、压力/OOM 变化、重复 unit（含 idle 与业务间复用）等不能计入有效样本。补充重算 profile 指纹后仍拒绝矛盾原始读数的测试。
+- 真实管道复现了只到达 `AC` 而写端未关闭时的 ACK 卡死。RESULT/ACK 现按同一条消息的总时限分段读取；模拟 systemd 检查正常释放、状态不明或矛盾、停止超时后的再次确认及异常路径只停止该次 unit。
+
 ## 已执行验证
 
 - `python -m py_compile resource_benchmark.py tests/test_resource_benchmark.py`：通过。
@@ -60,19 +72,29 @@
 - 最近单独执行的业务异常用例：3 项通过。
 - 完整普通模式 `PYTHONPATH=/tmp/opencode/stage-c-deps python -m unittest tests.test_resource_benchmark -v`：194 项通过（15.693 秒）。
 - 完整优化模式 `PYTHONPATH=/tmp/opencode/stage-c-deps python -O -m unittest tests.test_resource_benchmark -v`：194 项通过（15.732 秒）。
-- 本轮回归未暴露新的代码或测试问题，因此没有新增源码修改。
-- 尚未完成全量阶段 B discover、真实 systemd scope 验证和跨进程独立恢复验证。
+- 上述 194 项为 `34af01e` 基线。故障注入修复后 `CommitRecoveryTests` 共 34 项，已包含在下列完整模块回归中；子进程随父进程使用相同优化级别：
+  - `PYTHONPATH=/tmp/opencode/stage-c-deps python -m unittest tests.test_resource_benchmark`：200 项通过（30.239 秒）。
+  - `PYTHONPATH=/tmp/opencode/stage-c-deps python -O -m unittest tests.test_resource_benchmark`：200 项通过（29.642 秒）。
+- 测量证据修复后，完整模块回归及检查：
+  - `PYTHONPATH=/tmp/opencode/stage-c-deps python -m unittest tests.test_resource_benchmark`：220 项通过（37.704 秒）。
+  - `PYTHONPATH=/tmp/opencode/stage-c-deps python -O -m unittest tests.test_resource_benchmark`：220 项通过（35.849 秒）。
+  - `python -m py_compile resource_benchmark.py tests/test_resource_benchmark.py`、`git diff --check` 通过；冻结文件相对 HEAD 无差异。
+  - 测量验证使用临时 `/proc`、cgroup 文件树、模拟的 reset/内核读数与 systemd 进程返回值，以及真实本地管道。未启动真实 scope、未写宿主机 cgroup。
+
+### 本轮：阶段 B 全量 discover（已完成）
+
+- Python 3.14.11，使用上述临时目录中的依赖。以下两次运行均无失败、错误或跳过：
+  - `PYTHONPATH=/tmp/opencode/stage-c-deps python -m unittest discover -s tests -v`：392 项通过（78.332 秒）。
+  - `PYTHONPATH=/tmp/opencode/stage-c-deps python -O -m unittest discover -s tests -v`：392 项通过（75.139 秒）。
+- 每次覆盖 8 个模块：`resource_benchmark` 220、`resource_probe` 83、`auth_v1` 37、`panels_v1` 24、`web_v1` 10、`control_v1` 7、`xray_v1` 7、`runner_v1` 4。未出现新的状态机回归。
+- 实机验收 BLOCKED（不属于上述测试的跳过项）：`/usr/bin/systemd-run` 和 `/usr/bin/systemctl` 均不可执行；`capture_environment(service_path=DEFAULT_SERVICE)` 返回 `valid=False`，服务 cgroup 目录不存在；PATH 中未找到 `xray`。真实 scope、内核峰值及 Xray 自检仍待具备服务环境的主机验证，断电恢复也未验收。
 
 ## 下一步清单
 
-1. 补齐/验证用户要求的故障注入测试：journal replace、formal write/replace/fsync、journal 缺失/损坏、formal/backup 损坏、外部修改、重复恢复、`--force` 绕过保护、真正跨进程恢复。
-2. 补充 available 采样、reset 失败、scope 生命周期和有效样本证据测试。
-3. 检查并修正完整测试中可能暴露的 `ProfileWriter` 状态机问题。
-4. 运行 `PYTHONPATH=/tmp/opencode/stage-c-deps python -m unittest discover -s tests -v` 与 `-O` discover，记录阶段 B 回归结果及缺少 systemd/真实服务依赖的 BLOCKED 项。
-5. 最后检查冻结文件、`git diff --check`、`git status`、diff 统计，并生成最终交付报告。
+1. 下一会话生成最终交付报告。核对冻结文件、`git diff --check`、`git status` 和相对 `4880b66` 的提交统计，区分 Stage C 提交、既有 `README.md` 修改及实机验收限制。
 
 ## 注意事项
 
 - 不要修改 `resource_probe.py` 或其他冻结文件。
-- 不要 commit/push/merge/rebase/reset/stash。
-- 当前环境不能宣称真实 `systemd-run --scope`、真实 `memory.peak`、真实 Xray 自检、断电/进程中断恢复已经验收；必须保留 fail-closed 并在最终报告中明确区分。
+- 本次授权仅适用于上述 Stage C 提交与推送。后续未另获用户授权不要 commit/push；不要 merge/rebase/reset/stash。
+- 当前只验证了临时目录内受控的进程退出与重启恢复。不能据此宣称真实断电、任意并发外部写入、真实 `systemd-run --scope`、真实 `memory.peak` 或真实 Xray 自检已经验收；必须保留 fail-closed 并在最终报告中明确区分。
