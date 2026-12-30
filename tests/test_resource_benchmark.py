@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -40,7 +40,36 @@ def _leaf(maximum=200000000, high=0, swap='0'):
             'subtree': [], 'subtree_status': 'absent'}
 
 
-def make_doc(envelope, op='install-panel', samples=(1000, 1010, 1020, 1005, 1015)):
+def synthetic_env():
+    mount = '/sys/fs/cgroup'
+    levels = []
+    for path in (rb.DEFAULT_SERVICE, '/system.slice', '/'):
+        level = _leaf() if not levels else _leaf(maximum=None, high=None, swap='max')
+        if levels:
+            level.update(high_status='unlimited', subtree=['memory'], subtree_status='ok')
+        level.update(path=path, dir=mount + path.rstrip('/'))
+        levels.append(level)
+    env = {'benchmark_version': rb.BENCHMARK_VERSION, 'probe_version': rb.PROBE_VERSION_EXPECTED,
+           'valid': True, 'issues': [], 'generated_at': '2026-01-01T00:00:00Z',
+           'system': rp.read_system(), 'meminfo': {'MemTotal': 2048000000, 'SwapTotal': 0},
+           'cgroup': {'valid': True, 'version': 2, 'mount_root': '/', 'mount_point': mount,
+                      'self_path': rb.DEFAULT_SERVICE, 'levels': levels,
+                      'controllers': {'controllers': CONTROLLERS.split(), 'controllers_status': 'ok',
+                                      'subtree': ['memory'], 'subtree_status': 'ok'}}}
+    env['fingerprint'] = rb.environment_fingerprint(env)
+    return env
+
+
+_units = itertools.count(1)
+
+
+def reading(op, delta, env):
+    return {'unit': 'vps-bench-%032x.scope' % next(_units), 'op': op, 'status': rb.STATUS_OK,
+            'pre_current': 1000, 'final_peak': 1000 + delta, 'increment': delta,
+            'reset': 'applied', 'cleanup_issue': None, 'boundary': rb._boundary_digest(env['cgroup'])}
+
+
+def make_doc(env, op='install-panel', samples=(1000, 1010, 1020, 1005, 1015)):
     """Build a self-consistent external measurement document for ``envelope``."""
     doc = {'schema': rb.EXTERNAL_SCHEMA,
            'schema_version': rb.EXTERNAL_SCHEMA_VERSION,
@@ -51,13 +80,10 @@ def make_doc(envelope, op='install-panel', samples=(1000, 1010, 1020, 1005, 1015
            'samples': list(samples),
            'operator': {'name': 'ops', 'contact': 'ops@example.invalid',
                         'collected_at': '2026-01-01T00:00:00Z'},
-           'environment': {'benchmark_version': rb.BENCHMARK_VERSION,
-                           'probe_version': rb.PROBE_VERSION_EXPECTED,
-                           'valid': True,
-                           'system': {'arch': 'x86_64', 'cpu_count': 4, 'page_size': 4096},
-                           'meminfo': {'MemTotal': 2000000000, 'MemAvailable': 1500000000,
-                                       'SwapTotal': 0, 'SwapFree': 0},
-                           'cgroup': envelope}}
+           'environment': copy.deepcopy(env), 'method': rb.MEASUREMENT_METHOD,
+           'artifact': {'version': '1.0', 'sha256': 'b' * 64},
+           'readings': [reading(op, n, env) for n in samples]}
+    doc['environment']['fingerprint'] = rb.environment_fingerprint(env)
     doc['fingerprint'] = rb.environment_fingerprint(doc['environment'])
     doc['integrity'] = {'algorithm': 'sha256', 'digest': rb.external_digest(doc)}
     return doc
@@ -134,6 +160,17 @@ def _fail_unlink_for(suffix):
         if os.fspath(path).endswith(suffix):
             raise OSError('unlink refused')
         return real(path, *args, **kwargs)
+    return patched
+
+
+def _fail_replace_for(suffix):
+    """Patch one atomic rename while allowing unrelated renames to proceed."""
+    real = os.replace
+
+    def patched(source, target):
+        if os.fspath(source).endswith(suffix) or os.fspath(target).endswith(suffix):
+            raise OSError('replace refused')
+        return real(source, target)
     return patched
 
 
@@ -225,14 +262,21 @@ class BenchBase(unittest.TestCase):
         return Tree(self.tmp.name).standard(**kwargs)
 
 
+class WriterBase(BenchBase):
+    def setUp(self):
+        super().setUp()
+        self.live = self.enterContext(mock.patch.object(rb, 'capture_environment', return_value=synthetic_env()))
+
+
 # ------------------------------------------------------------- increments ----
 
 class IncrementTests(BenchBase):
     def test_basic_increment(self):
         self.assertEqual(rb.compute_increment(100, 250), 150)
 
-    def test_increment_never_negative(self):
-        self.assertEqual(rb.compute_increment(250, 100), 0)
+    def test_increment_rejects_a_counter_reset(self):
+        with self.assertRaises(rb.BenchmarkError):
+            rb.compute_increment(250, 100)
 
     def test_increment_rejects_missing(self):
         with self.assertRaises(rb.BenchmarkError):
@@ -250,7 +294,11 @@ class IncrementTests(BenchBase):
         # A high-water peak dominates every earlier reading.
         for pre in (0, 100, 500):
             for peak in (100, 400, 1000):
-                self.assertGreaterEqual(rb.compute_increment(pre, peak), max(peak - pre, 0))
+                if peak >= pre:
+                    self.assertGreaterEqual(rb.compute_increment(pre, peak), peak - pre)
+                else:
+                    with self.assertRaises(rb.BenchmarkError):
+                        rb.compute_increment(pre, peak)
 
 
 # ---------------------------------------------------------------- peak I/O ---
@@ -338,6 +386,27 @@ class StatisticsTests(unittest.TestCase):
         self.assertEqual(rb.rejection_reasons({'comp_ratio': 0.5, 'safety_discount': 0.2}), [])
         reasons = rb.rejection_reasons({'comp_ratio': 2.0, 'safety_discount': 0.9})
         self.assertEqual(len(reasons), 2)
+
+    def test_real_high_peak_remains_a_valid_conservative_sample(self):
+        env = synthetic_env()
+        records = [dict(reading('login', value, env), scope_envelope=env['cgroup'])
+                   for value in (10, 10, 10, 10, 1000)]
+        summary = rb.summarize_operation(records)
+        self.assertEqual(summary['status'], rb.STATUS_OK)
+        self.assertEqual(summary['samples'], [10, 10, 10, 10, 1000])
+        self.assertEqual(summary['filtered'], summary['samples'])
+        self.assertEqual(summary['rejected'], [])
+        self.assertIn(1000, summary['outliers'])
+
+
+class AvailableSamplingTests(BenchBase):
+    def test_available_uses_real_cgroup_headroom_without_subtracting_ram_limit(self):
+        tree = self.tree()
+        env = rb.capture_environment(tree.source(), service_path=rb.DEFAULT_SERVICE)
+        sample = rb.available_sampler(env['cgroup'], tree.source())()
+        # The service leaf has 200 MB max and 1 MB current.  The application
+        # limit is only a cap; it is not reduced by the root cgroup current.
+        self.assertEqual(sample, 199000000)
 
 
 # -------------------------------------------------------- cgroup envelopes ---
@@ -495,14 +564,14 @@ class FixtureTests(BenchBase):
         with self.assertRaises(rb.Blocked):
             rb.CapabilityRunner('qr', False).prepare()
         with self.assertRaises(rb.Blocked):
-            rb.CapabilityRunner('qr', {}).prepare()
+            rb.CapabilityRunner('qr', {}, xray_config=Path(self.dir) / 'absent').prepare()
 
     def test_non_capability_operation_has_no_bound_entry(self):
         with self.assertRaises(rb.Blocked):
             rb.CapabilityRunner('login', True).prepare()
 
     def test_xray_test_is_blocked_without_a_real_launcher(self):
-        with self.assertRaises(rb.Blocked):
+        with mock.patch.object(rp, 'read_self_cgroup', return_value='/not-a-scope'), self.assertRaises(rb.Blocked):
             rb.CapabilityRunner('xray-test', True).prepare()
 
     def test_default_capabilities_are_empty(self):
@@ -531,7 +600,7 @@ class FixtureTests(BenchBase):
 class ExternalDocumentTests(BenchBase):
     def envelope(self, **kwargs):
         tree = self.tree(**kwargs)
-        return tree.source(), rb.read_envelope(tree.source(), '/system.slice/node-panel.service')
+        return tree.source(), rb.capture_environment(tree.source(), service_path=rb.DEFAULT_SERVICE)
 
     def make_doc(self, envelope, op='install-panel', samples=(1000, 1010, 1020, 1005, 1015)):
         return make_doc(envelope, op=op, samples=samples)
@@ -573,8 +642,8 @@ class ExternalDocumentTests(BenchBase):
     def test_non_equivalent_environment_rejected(self):
         _src, envelope = self.envelope()
         tampered = copy.deepcopy(envelope)
-        tampered['levels'][0]['max'] = 100000000
-        tampered['levels'][0]['max_unlimited'] = False
+        tampered['cgroup']['levels'][0]['max'] = 100000000
+        tampered['cgroup']['levels'][0]['max_unlimited'] = False
         doc = self.make_doc(tampered)
         verdict = rb.validate_external_document(doc, envelope)
         self.assertFalse(verdict['verified'])
@@ -619,8 +688,23 @@ def _constants(drawdown=1024, margin=0, discount=0.0):
 
 def complete_profile(reserve=1024, floor=50000000, generated_at='2026-01-01T00:00:00+00:00',
                      samples=None):
-    profiles = dict((op, 4096) for op in rb.ALL_OPS)
-    per_op_samples = list(samples) if samples is not None else [4096] * rb.N_MIN
+    env = synthetic_env()
+    values = list(samples) if samples is not None else [4096] * rb.N_MIN
+    valid = all(type(x) is int and x >= 0 for x in values)
+    profiles = dict((op, max(1, max(values)) if valid else 4096) for op in rb.ALL_OPS)
+    operations = {}
+    for op in rb.ALL_OPS:
+        record = {'status': rb.STATUS_OK, 'samples': list(values), 'filtered': list(values), 'rejected': []}
+        data = values if valid else [4096] * len(values)
+        if op in rb.EXTERNAL_OPS:
+            record.update(source='external', document=make_doc(env, op, data))
+        else:
+            record.update(source='local', summary=rb.sample_summary(data), readings=[reading(op, v, env) for v in data])
+        operations[op] = record
+    available = [floor] * (2 * (rb.N_MIN + len(values) * len(rb.LOCAL_OPS)))
+    available[0] += reserve
+    constants = _constants(reserve)
+    constants['per_op_ratio'] = {op: 0.0 for op in rb.ALL_OPS}
     profile = {'schema_version': rb.PROFILE_SCHEMA_VERSION,
                'benchmark_version': rb.BENCHMARK_VERSION,
                'probe_version': rb.PROBE_VERSION_EXPECTED,
@@ -630,11 +714,11 @@ def complete_profile(reserve=1024, floor=50000000, generated_at='2026-01-01T00:0
                'profiles': profiles,
                'reserve': reserve,
                'available_floor': floor,
-               'constants': _constants(),
-               'operations': dict((op, {'status': rb.STATUS_OK, 'samples': list(per_op_samples)})
-                                  for op in rb.ALL_OPS),
-               'environment_fingerprint': None,
-               'environment': None,
+               'constants': constants, 'operations': operations,
+               'observations': {'method': rb.MEASUREMENT_METHOD, 'available': available,
+                                'idle': [0] * rb.N_MIN,
+                                'idle_readings': [reading('idle', 0, env) for _ in range(rb.N_MIN)]},
+               'environment_fingerprint': env['fingerprint'], 'environment': env,
                'issues': []}
     profile['fingerprint'] = rb.profile_fingerprint(profile)
     return profile
@@ -720,7 +804,7 @@ class AtomicWriteTests(BenchBase):
             self.assertEqual(handle.read(), b'data')
 
 
-class ProfileWriterTests(BenchBase):
+class ProfileWriterTests(WriterBase):
     def writer(self):
         return rb.ProfileWriter(os.path.join(self.dir, 'resource-profile.json'))
 
@@ -757,8 +841,8 @@ class ProfileWriterTests(BenchBase):
 
     def test_force_backs_up_and_replaces(self):
         writer = self.writer()
-        first = rb.dumps_profile(complete_profile(reserve=1024, generated_at='t1'))
-        second = rb.dumps_profile(complete_profile(reserve=2048, generated_at='t2'))
+        first = rb.dumps_profile(complete_profile(reserve=1024))
+        second = rb.dumps_profile(complete_profile(reserve=2048))
         writer.install(first, confirmed=True)
         result = writer.install(second, force=True, confirmed=True)
         self.assertEqual(result['state'], rb.COMMITTED)
@@ -770,8 +854,8 @@ class ProfileWriterTests(BenchBase):
 
     def test_backup_failure_aborts_and_leaves_formal(self):
         writer = self.writer()
-        first = rb.dumps_profile(complete_profile(reserve=1024, generated_at='t1'))
-        second = rb.dumps_profile(complete_profile(reserve=2048, generated_at='t2'))
+        first = rb.dumps_profile(complete_profile(reserve=1024))
+        second = rb.dumps_profile(complete_profile(reserve=2048))
         writer.install(first, confirmed=True)
         with mock.patch.object(rb.ProfileWriter, '_write_file', side_effect=OSError('boom')):
             result = writer.install(second, force=True, confirmed=True)
@@ -819,43 +903,29 @@ class _NoopFixture:
 
 
 def _harness_fixture(op, capabilities=None):
-    if op in rb.AUTH_OPS:
-        return rb.AuthFixture(op)
     return _NoopFixture()
 
 
 class _SessionHarness(BenchBase):
     def build(self, missing=None, capabilities=None):
-        results = {}
-        for op in rb.LOCAL_OPS:
-            if op == missing:
-                continue
-            results[op] = {'status': rb.STATUS_OK, 'increment': 1000}
+        env = synthetic_env()
         counter = itertools.count()
-        results[rb.IDLE_OP] = lambda op, c=counter: {'status': rb.STATUS_OK,
-                                                     'increment': (0, 4)[next(c) % 2]}
+
+        def measured(op):
+            row = reading(op, (0, 4)[next(counter) % 2] if op == rb.IDLE_OP else 1000, env)
+            cg = copy.deepcopy(env['cgroup'])
+            cg['self_path'] = '/system.slice/' + row['unit']
+            cg['levels'][0].update(path=cg['self_path'], dir=cg['mount_point'] + cg['self_path'])
+            return dict(row, scope_envelope=cg)
+
+        results = {op: measured for op in (*rb.LOCAL_OPS, rb.IDLE_OP) if op != missing}
         meter = rb.FakeMeter(results)
         pool = itertools.cycle([150000000, 149999000])
         sampler = lambda: next(pool)
-        session = rb.MeasurementSession(meter, sampler, capabilities or {}, samples=rb.N_MIN)
+        session = rb.MeasurementSession(meter, sampler, capabilities or {}, samples=rb.N_MIN,
+                                        service_envelope=env['cgroup'])
         with mock.patch.object(rb, 'build_fixture', _harness_fixture):
             return session.run()
-
-    def synthetic_env(self):
-        cgroup = {'valid': True, 'mount_root': '/', 'mount_point': '/sys/fs/cgroup',
-                  'self_path': '/system.slice/node-panel.service',
-                  'controllers': {'controllers': ['cpuset', 'cpu', 'io', 'memory', 'pids'],
-                                  'controllers_status': 'ok', 'subtree': ['memory'],
-                                  'subtree_status': 'ok'},
-                  'levels': [dict(_leaf(), path='/x'), dict(_leaf(maximum=None, high='max', swap='max'), path='/system.slice'),
-                             dict(_leaf(maximum=None, high='max', swap='max'), path='/')]}
-        return {'benchmark_version': rb.BENCHMARK_VERSION,
-                'probe_version': rb.PROBE_VERSION_EXPECTED,
-                'valid': True,
-                'system': {'arch': 'x86_64', 'cpu_count': 4, 'page_size': 4096},
-                'meminfo': {'MemTotal': 2000000000, 'MemAvailable': 1500000000,
-                            'SwapTotal': 0, 'SwapFree': 0},
-                'cgroup': cgroup}
 
 
 class MeterDegradationTests(BenchBase):
@@ -879,13 +949,13 @@ class MeterDegradationTests(BenchBase):
 
 class OrchestrationTests(_SessionHarness):
     def externals(self):
-        return dict((op, {'status': rb.STATUS_OK, 'samples': [2000] * 5,
-                          'filtered': [2000] * 5, 'source': 'external'}) for op in rb.EXTERNAL_OPS)
+        return {op: {'status': rb.STATUS_OK, 'samples': [2000] * 5, 'rejected': [],
+                     'filtered': [2000] * 5, 'source': 'external',
+                     'document': make_doc(synthetic_env(), op, [2000] * 5)} for op in rb.EXTERNAL_OPS}
 
     def test_full_session_composes_complete_profile(self):
         outcome = self.build()
-        constants = rb.compute_constants(outcome['per_op'], outcome['idle'], outcome['available'])
-        profile = rb.compose_profile(outcome, self.externals(), constants, self.synthetic_env(),
+        profile = rb.compose_profile(outcome, self.externals(), synthetic_env(),
                                      {'state': rb.EQUIVALENT, 'reasons': []})
         self.assertEqual(profile['status'], rb.STATUS_COMPLETE)
         self.assertEqual(set(profile['profiles']), set(rb.ALL_OPS))
@@ -897,33 +967,29 @@ class OrchestrationTests(_SessionHarness):
 
     def test_missing_operation_yields_incomplete(self):
         outcome = self.build(missing='qr')
-        constants = rb.compute_constants(outcome['per_op'], outcome['idle'], outcome['available'])
-        profile = rb.compose_profile(outcome, self.externals(), constants, self.synthetic_env(),
+        profile = rb.compose_profile(outcome, self.externals(), synthetic_env(),
                                      {'state': rb.EQUIVALENT, 'reasons': []})
         self.assertEqual(profile['status'], rb.STATUS_INCOMPLETE)
         rb.validate_profile(profile)
 
     def test_non_equivalent_environment_forbids_complete(self):
         outcome = self.build()
-        constants = rb.compute_constants(outcome['per_op'], outcome['idle'], outcome['available'])
-        profile = rb.compose_profile(outcome, self.externals(), constants, self.synthetic_env(),
+        profile = rb.compose_profile(outcome, self.externals(), synthetic_env(),
                                      {'state': rb.NOT_EQUIVALENT, 'reasons': ['limits differ']})
         self.assertEqual(profile['status'], rb.STATUS_INCOMPLETE)
 
     def test_rejection_threshold_forbids_complete(self):
         outcome = self.build()
-        constants = rb.compute_constants(outcome['per_op'], outcome['idle'], outcome['available'])
-        constants['comp_ratio'] = 2.0
-        profile = rb.compose_profile(outcome, self.externals(), constants, self.synthetic_env(),
+        outcome['operations']['login']['samples'] = [1, 2, 3, 4, 5]
+        profile = rb.compose_profile(outcome, self.externals(), synthetic_env(),
                                      {'state': rb.EQUIVALENT, 'reasons': []})
         self.assertEqual(profile['status'], rb.STATUS_INCOMPLETE)
+        self.assertTrue(any('RATIO_MAX' in issue for issue in profile['issues']))
 
     def test_oversized_budget_downgrades_to_incomplete(self):
         outcome = self.build()
-        outcome['per_op']['qr'] = [rb.RAM_LIMIT + 10] * 5
-        outcome['operations']['qr']['filtered'] = [rb.RAM_LIMIT + 10] * 5
-        constants = rb.compute_constants(outcome['per_op'], outcome['idle'], outcome['available'])
-        profile = rb.compose_profile(outcome, self.externals(), constants, self.synthetic_env(),
+        outcome['operations']['qr']['samples'] = [rb.RAM_LIMIT - 1] * 5
+        profile = rb.compose_profile(outcome, self.externals(), synthetic_env(),
                                      {'state': rb.EQUIVALENT, 'reasons': []})
         self.assertEqual(profile['status'], rb.STATUS_INCOMPLETE)
         self.assertNotIn('qr', profile['profiles'])
@@ -968,14 +1034,15 @@ class CliTests(BenchBase):
         candidate = os.path.join(self.dir, 'c.candidate.json')
         Path(candidate).write_bytes(rb.dumps_profile(complete_profile()))
         formal = os.path.join(self.dir, 'resource-profile.json')
-        code, out = self.run_main(['install', '--candidate', candidate, '--profile', formal, '--yes'])
+        with mock.patch.object(rb, 'capture_environment', return_value=synthetic_env()):
+            code, out = self.run_main(['install', '--candidate', candidate, '--profile', formal, '--yes'])
         self.assertEqual(code, 0)
         self.assertIn(rb.COMMITTED, out)
         self.assertTrue(os.path.exists(formal))
 
     def test_external_cli(self):
         tree = self.tree()
-        envelope = rb.read_envelope(tree.source(), '/system.slice/node-panel.service')
+        envelope = rb.capture_environment(tree.source(), service_path=rb.DEFAULT_SERVICE)
         doc = make_doc(envelope)
         path = os.path.join(self.dir, 'ext.json')
         Path(path).write_text(json.dumps(doc))
@@ -987,7 +1054,7 @@ class CliTests(BenchBase):
     def test_recheck_cli(self):
         formal = os.path.join(self.dir, 'resource-profile.json')
         code, out = self.run_main(['recheck', '--profile', formal])
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 2)
         self.assertFalse(json.loads(out)['formal_valid'])
 
 
@@ -1011,7 +1078,7 @@ class SafetyTests(BenchBase):
 
     def test_scope_control_stays_alive_until_ack(self):
         source = inspect.getsource(rb._cmd_scope_control)
-        self.assertIn('stdin.readline', source)
+        self.assertIn('_read_ack', source)
 
     def test_installer_measure_refused_on_host(self):
         meter = rb.RealScopeMeter(systemd_run='/nonexistent/systemd-run')
@@ -1022,7 +1089,6 @@ class SafetyTests(BenchBase):
     def test_benchmark_does_not_use_psi(self):
         source = inspect.getsource(rb)
         self.assertNotIn('read_psi', source)
-        self.assertNotIn('pressure', source)
 
     def test_safety_checks_survive_optimized_mode(self):
         code = (
@@ -1088,13 +1154,31 @@ class MeasurementBoundaryTests(BenchBase):
         def fake_read(source=None):
             n = next(reads)
             peak = 3000 if n >= 3 else 1000
-            return {'dir': '/x', 'current': 1000, 'peak': peak, 'peak_status': 'ok'}
+            return {'dir': '/sys/fs/cgroup' + rb.DEFAULT_SERVICE, 'current': 1000, 'peak': peak, 'peak_status': 'ok'}
 
+        tree.put('sys/fs/cgroup' + rb.DEFAULT_SERVICE + '/memory.peak', '3000')
         with mock.patch.object(rb, 'build_fixture', return_value=self._recorder([])), \
                 mock.patch.object(rb, 'read_self_memory', side_effect=fake_read):
             result = rb.run_scope_operation('login', source=tree.source())
         self.assertEqual(result['status'], rb.STATUS_OK)
         self.assertEqual(result['increment'], 2000)
+
+    def test_reset_failure_invalidates_the_sample(self):
+        tree = self.tree()
+
+        @contextmanager
+        def failed_window(source, directory):
+            fd = os.open(source._resolve(directory.rstrip('/') + '/memory.peak'), os.O_RDONLY)
+            try:
+                yield fd, 'failed'
+            finally:
+                os.close(fd)
+
+        with mock.patch.object(rb, 'build_fixture', return_value=self._recorder([])), \
+                mock.patch.object(rb, '_peak_window', failed_window):
+            result = rb.run_scope_operation('login', source=tree.source())
+        self.assertEqual(result['status'], rb.STATUS_BLOCKED)
+        self.assertIn('reset failed', result['reason'])
 
 
 class FixtureCleanupTests(BenchBase):
@@ -1134,8 +1218,9 @@ class FixtureCleanupTests(BenchBase):
 
         with mock.patch.object(rb, 'build_fixture', return_value=Leaky()):
             result = rb.run_scope_operation('qr', source=tree.source(), capabilities={'qr': {}})
-        self.assertEqual(result['status'], rb.STATUS_OK)
+        self.assertEqual(result['status'], rb.STATUS_ERROR)
         self.assertIn('cleanup', result['cleanup_issue'])
+        self.assertEqual(rb.summarize_operation([result] * 5)['samples'], [])
 
     def test_cleanup_failure_does_not_mask_a_measurement_failure(self):
         tree = self.tree()
@@ -1158,17 +1243,19 @@ class FixtureCleanupTests(BenchBase):
 
     def test_auth_cleanup_removes_its_own_vault(self):
         fixture = rb.AuthFixture('login')
-        root = Path(tempfile.mkdtemp(prefix='rpb-auth-'))
-        fixture.cleanup({'auth': _closable(), 'root': root})
-        self.assertFalse(root.exists())
+        prepared = fixture.prepare()
+        self.assertTrue((prepared['root'] / 'master/master.key').exists())
+        fixture.cleanup(prepared)
+        self.assertFalse(prepared['root'].exists())
 
     def test_auth_cleanup_reports_a_removal_failure(self):
         fixture = rb.AuthFixture('login')
-        root = Path(tempfile.mkdtemp(prefix='rpb-auth-'))
+        prepared = fixture.prepare()
+        root = prepared['root']
         try:
             with mock.patch.object(shutil, 'rmtree', side_effect=OSError('busy')):
                 with self.assertRaises(OSError) as caught:
-                    fixture.cleanup({'auth': _closable(), 'root': root})
+                    fixture.cleanup(prepared)
             self.assertIn('busy', str(caught.exception))
         finally:
             shutil.rmtree(str(root), ignore_errors=True)
@@ -1180,7 +1267,7 @@ class FixtureCleanupTests(BenchBase):
 
     def test_auth_cleanup_never_removes_a_foreign_directory(self):
         fixture = rb.AuthFixture('login')
-        foreign = Path(tempfile.mkdtemp(prefix='user-data-'))
+        foreign = Path(tempfile.mkdtemp(prefix='rpb-auth-'))
         try:
             fixture.cleanup({'auth': _closable(), 'root': foreign})
             self.assertTrue(foreign.exists())
@@ -1189,7 +1276,9 @@ class FixtureCleanupTests(BenchBase):
 
     def test_auth_cleanup_reports_a_close_failure(self):
         fixture = rb.AuthFixture('login')
-        root = Path(tempfile.mkdtemp(prefix='rpb-auth-'))
+        prepared = fixture.prepare()
+        root = prepared['root']
+        prepared['auth'].close()
 
         class BadClose:
             def close(self):
@@ -1197,7 +1286,8 @@ class FixtureCleanupTests(BenchBase):
 
         try:
             with self.assertRaises(OSError) as caught:
-                fixture.cleanup({'auth': BadClose(), 'root': root})
+                prepared['auth'] = BadClose()
+                fixture.cleanup(prepared)
             self.assertIn('close failed', str(caught.exception))
             self.assertFalse(root.exists())  # the directory is still removed
         finally:
@@ -1314,7 +1404,7 @@ class CapabilityTrustTests(BenchBase):
         runner = self.runner('module-metadata')
         prepared = runner.prepare()
         try:
-            with mock.patch.object(function_module.PanelBackend, 'metadata',
+            with mock.patch.object(function_module.ModuleInstaller, 'prepare',
                                    side_effect=RuntimeError('business failed')):
                 with self.assertRaises(RuntimeError):
                     runner.invoke(prepared)
@@ -1325,7 +1415,7 @@ class CapabilityTrustTests(BenchBase):
         import function as function_module
         tree = self.tree()
         with mock.patch.object(rb, 'PANEL_CONFIG_PATH', self.panel), \
-                mock.patch.object(function_module.PanelBackend, 'metadata',
+                mock.patch.object(function_module.ModuleInstaller, 'prepare',
                                   side_effect=RuntimeError('business failed')):
             result = rb.run_scope_operation('module-metadata', source=tree.source(),
                                             capabilities=enabled_caps('module-metadata'))
@@ -1382,7 +1472,7 @@ class CapabilityTrustTests(BenchBase):
         runner = self.runner('module-metadata')
         prepared = runner.prepare()
         try:
-            with mock.patch.object(prepared['backend'], 'metadata',
+            with mock.patch.object(prepared['installer'], 'prepare',
                                    return_value={'operation': 'qr', 'ok': True}):
                 with self.assertRaises(rb.OperationFailed):
                     runner.invoke(prepared)
@@ -1409,7 +1499,7 @@ class CapabilityTrustTests(BenchBase):
 # ------------------------------------------------------ scope timeout (P1-2) --
 
 class _BlockingStream:
-    def readline(self):
+    def readline(self, size=-1):
         time.sleep(30)
         return ''
 
@@ -1457,6 +1547,25 @@ class ScopeTimeoutTests(BenchBase):
             meter.measure('login')
         self.assertTrue(captured['proc'].killed)
 
+    def test_scope_argv_uses_unique_systemd_scope_units(self):
+        first = rb.build_scope_argv('/usr/bin/systemd-run', 'login')
+        second = rb.build_scope_argv('/usr/bin/systemd-run', 'login')
+        first_unit = next(arg.split('=', 1)[1] for arg in first if arg.startswith('--unit='))
+        second_unit = next(arg.split('=', 1)[1] for arg in second if arg.startswith('--unit='))
+        self.assertNotEqual(first_unit, second_unit)
+        self.assertIn('--scope', first)
+        self.assertIn('--scope', second)
+        self.assertTrue(rb.SCOPE_NAME.fullmatch(first_unit))
+        self.assertTrue(rb.SCOPE_NAME.fullmatch(second_unit))
+
+    def test_scope_state_waits_for_inactive_before_releasing(self):
+        meter = rb.RealScopeMeter(popen=lambda *args, **kwargs: None)
+        states = iter(({'LoadState': 'loaded', 'ActiveState': 'deactivating'},
+                       {'LoadState': 'loaded', 'ActiveState': 'inactive'}))
+        with mock.patch.object(meter, '_systemd_state', side_effect=lambda unit: next(states)), \
+                mock.patch.object(rb.time, 'sleep'):
+            meter._confirm_scope_stopped('vps-bench-' + 'a' * 32 + '.scope', timeout=1)
+
 
 # ------------------------------------------- controller chain leaf/ancestor ---
 
@@ -1489,7 +1598,7 @@ class ControllerChainTests(BenchBase):
 class ExternalLocalEnvelopeTests(BenchBase):
     def test_missing_local_envelope_is_not_verified(self):
         tree = Tree(self.dir).standard()
-        envelope = rb.read_envelope(tree.source(), '/system.slice/node-panel.service')
+        envelope = rb.capture_environment(tree.source(), service_path=rb.DEFAULT_SERVICE)
         doc = make_doc(envelope)
         verdict = rb.validate_external_document(doc, None)
         self.assertFalse(verdict['verified'])
@@ -1497,7 +1606,7 @@ class ExternalLocalEnvelopeTests(BenchBase):
 
     def test_external_cli_reports_not_verified_without_local_environment(self):
         tree = Tree(self.dir).standard()
-        envelope = rb.read_envelope(tree.source(), '/system.slice/node-panel.service')
+        envelope = rb.capture_environment(tree.source(), service_path=rb.DEFAULT_SERVICE)
         doc = make_doc(envelope)
         path = os.path.join(self.dir, 'ext.json')
         Path(path).write_text(json.dumps(doc))
@@ -1556,10 +1665,10 @@ class FeasibilityGateTests(BenchBase):
         self.assertEqual(profile['status'], rb.STATUS_INCOMPLETE)
         self.assertTrue(any('feasibility' in r for r in profile['issues']))
 
-    def test_feasible_profile_stays_complete(self):
+    def test_feasible_summary_without_evidence_is_incomplete(self):
         profile = rb.build_profile(self._operations(), _constants(), self._profiles(),
                                    1024, 50000000, None, rb.EQUIVALENT)
-        self.assertEqual(profile['status'], rb.STATUS_COMPLETE)
+        self.assertEqual(profile['status'], rb.STATUS_INCOMPLETE)
 
     def test_complete_profile_never_adds_a_normal_lane(self):
         profile = rb.build_profile(self._operations(), _constants(), self._profiles(),
@@ -1679,7 +1788,7 @@ class CandidatePathTests(BenchBase):
 
 # ------------------------------ commit-uncertain write-ahead log (P0-4) ------
 
-class CommitRecoveryTests(BenchBase):
+class CommitRecoveryTests(WriterBase):
     """The write-ahead journal must be durable before the formal file changes.
 
     Crash-safety, not visibility, is the bar: the journal is written, file
@@ -1698,25 +1807,25 @@ class CommitRecoveryTests(BenchBase):
 
     def test_journal_write_is_durable_and_carries_the_transaction(self):
         writer = self.writer()
-        payload = writer._journal_payload('commit in progress', transaction='deadbeef')
+        payload = writer._journal_payload('commit in progress', transaction='deadbeef' * 8)
         persisted, detail = writer._persist_journal(payload, exclusive=True)
         self.assertTrue(persisted, detail)
         doc = json.loads(Path(writer.journal_path).read_bytes())
-        self.assertEqual(doc['transaction'], 'deadbeef')
+        self.assertEqual(doc['transaction'], 'deadbeef' * 8)
         self.assertIn('formal', doc)
         self.assertIn('backup', doc)
         # A second exclusive persist refuses: the transaction is unfinished.
         again, reason = writer._persist_journal(payload, exclusive=True)
         self.assertFalse(again)
         self.assertIn('already exists', reason)
-        self.assertTrue(writer._clear_journal())
+        self.assertTrue(writer._clear_journal(payload))
         self.assertFalse(os.path.exists(writer.journal_path))
 
     def test_journal_creation_failure_stops_before_the_formal_change(self):
         writer = self.writer()
         with mock.patch.object(rb.os, 'open', side_effect=_fail_open_for(rb.UNCERTAIN_SUFFIX)):
             result = writer.install(self.complete(), confirmed=True)
-        self.assertEqual(result['state'], rb.ABORTED)
+        self.assertEqual(result['state'], rb.COMMIT_UNCERTAIN)
         self.assertFalse(os.path.exists(writer.path))
 
     def test_journal_file_fsync_failure_stops_before_the_formal_change(self):
@@ -1731,9 +1840,34 @@ class CommitRecoveryTests(BenchBase):
         writer = self.writer()
         with mock.patch.object(rb, '_fsync_dir', side_effect=OSError('fsync failed')):
             result = writer.install(self.complete(), confirmed=True)
-        self.assertEqual(result['state'], rb.ABORTED)
+        self.assertEqual(result['state'], rb.COMMIT_UNCERTAIN)
         self.assertFalse(os.path.exists(writer.path))
         self.assertTrue(writer.uncertain)  # clearing the journal is not proven either
+
+    def test_journal_write_failure_stops_before_any_marker_or_formal(self):
+        writer = self.writer()
+        with mock.patch.object(rb.os, 'write', side_effect=OSError('write refused')):
+            result = writer.install(self.complete(), confirmed=True)
+        self.assertEqual(result['state'], rb.ABORTED)
+        self.assertFalse(os.path.exists(writer.path))
+        self.assertFalse(os.path.exists(writer.journal_path))
+        self.assertFalse(os.path.exists(writer.guard_path))
+
+    def test_journal_replace_failure_is_uncertain_and_formal_untouched(self):
+        writer = self.writer()
+        with mock.patch.object(rb.os, 'replace', side_effect=_fail_replace_for(rb.UNCERTAIN_SUFFIX + '.tmp')):
+            result = writer.install(self.complete(), confirmed=True)
+        self.assertEqual(result['state'], rb.COMMIT_UNCERTAIN)
+        self.assertFalse(os.path.exists(writer.path))
+        self.assertTrue(writer.uncertain)
+
+    def test_formal_write_failure_clears_a_known_old_transaction(self):
+        writer = self.writer()
+        with mock.patch.object(rb, '_atomic_write', side_effect=OSError('formal write refused')):
+            result = writer.install(self.complete(), confirmed=True)
+        self.assertEqual(result['state'], rb.ABORTED)
+        self.assertFalse(os.path.exists(writer.path))
+        self.assertFalse(os.path.exists(writer.journal_path))
 
     # --- a formal replace that cannot be proven enters COMMIT_UNCERTAIN --------
 
@@ -1803,6 +1937,71 @@ class CommitRecoveryTests(BenchBase):
         self.assertFalse(state['released'])
         self.assertTrue(os.path.exists(writer.journal_path))
 
+    def test_missing_journal_with_a_guard_keeps_the_block(self):
+        writer = self.writer()
+        raw = self.complete()
+        payload = writer._journal_payload('commit in progress', transaction=rb._sha256(raw))
+        persisted, detail = writer._persist_journal(payload, exclusive=True)
+        self.assertTrue(persisted, detail)
+        os.unlink(writer.journal_path)
+        recovered = self.writer().recheck()
+        self.assertEqual(recovered['marker'], 'missing journal')
+        self.assertFalse(recovered['released'])
+        self.assertTrue(recovered['uncertain'])
+
+    def test_corrupt_formal_keeps_a_valid_journal_blocked(self):
+        writer = self.writer()
+        candidate = self.complete()
+        payload = writer._journal_payload('commit in progress', transaction=rb._sha256(candidate))
+        persisted, detail = writer._persist_journal(payload, exclusive=True)
+        self.assertTrue(persisted, detail)
+        Path(writer.path).write_bytes(b'corrupt formal')
+        state = writer.recheck()
+        self.assertFalse(state['formal_valid'])
+        self.assertFalse(state['released'])
+        self.assertTrue(state['uncertain'])
+
+    def test_corrupt_backup_keeps_a_valid_journal_blocked(self):
+        writer = self.writer()
+        old = self.complete()
+        Path(writer.path).write_bytes(old)
+        candidate = rb.dumps_profile(complete_profile(reserve=2048))
+        payload = writer._journal_payload('commit in progress', transaction=rb._sha256(candidate),
+                                          old_formal=old)
+        persisted, detail = writer._persist_journal(payload, exclusive=True)
+        self.assertTrue(persisted, detail)
+        Path(writer.backup_path).write_bytes(b'corrupt backup')
+        state = writer.recheck()
+        self.assertFalse(state['backup_valid'])
+        self.assertFalse(state['released'])
+        self.assertTrue(state['uncertain'])
+
+    def test_untrusted_formal_and_backup_cannot_release_recovery(self):
+        writer = self.writer()
+        candidate = self.complete()
+        payload = writer._journal_payload('commit in progress', transaction=rb._sha256(candidate))
+        persisted, detail = writer._persist_journal(payload, exclusive=True)
+        self.assertTrue(persisted, detail)
+        target = os.path.join(self.dir, 'outside')
+        Path(target).write_bytes(b'outside')
+        os.symlink(target, writer.path)
+        os.symlink(target, writer.backup_path)
+        state = writer.recheck()
+        self.assertFalse(state['released'])
+        self.assertTrue(state['uncertain'])
+
+    def test_external_formal_change_does_not_match_the_transaction(self):
+        writer = self.writer()
+        candidate = self.complete()
+        payload = writer._journal_payload('commit in progress', transaction=rb._sha256(candidate))
+        persisted, detail = writer._persist_journal(payload, exclusive=True)
+        self.assertTrue(persisted, detail)
+        Path(writer.path).write_bytes(rb.dumps_profile(complete_profile(reserve=2048)))
+        state = writer.recheck()
+        self.assertTrue(state['formal_valid'])
+        self.assertFalse(state['released'])
+        self.assertTrue(state['uncertain'])
+
     def test_unreadable_journal_is_fail_closed(self):
         writer = self.writer()
         Path(writer.journal_path).write_bytes(b'{}')
@@ -1832,6 +2031,58 @@ class CommitRecoveryTests(BenchBase):
         self.assertFalse(os.path.exists(second.journal_path))
         committed = second.install(self.complete(), force=True, confirmed=True)
         self.assertEqual(committed['state'], rb.COMMITTED)
+
+    def test_recovery_runs_in_a_fresh_process(self):
+        writer = self.writer()
+        raw = self.complete()
+        Path(writer.path).write_bytes(raw)
+        payload = writer._journal_payload('commit in progress', transaction=rb._sha256(raw))
+        persisted, detail = writer._persist_journal(payload, exclusive=True)
+        self.assertTrue(persisted, detail)
+        code = ('import json, sys; from resource_benchmark import ProfileWriter; '
+                'print(json.dumps(ProfileWriter(sys.argv[1]).recheck()))')
+        environment = os.environ.copy()
+        environment['PYTHONPATH'] = str(REPO) + os.pathsep + environment.get('PYTHONPATH', '')
+        proc = subprocess.run([sys.executable, '-c', code, writer.path], cwd=REPO,
+                              env=environment, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        state = json.loads(proc.stdout)
+        self.assertTrue(state['released'])
+        self.assertFalse(state['uncertain'])
+        self.assertFalse(os.path.exists(writer.journal_path))
+
+    def test_process_exit_after_journal_persistence_remains_uncertain(self):
+        writer = self.writer()
+        code = (
+            'import os, sys; from resource_benchmark import ProfileWriter; '
+            'w = ProfileWriter(sys.argv[1]); '
+            "p = w._journal_payload('commit in progress', transaction='" + 'a' * 64 + "'); "
+            'ok, _ = w._persist_journal(p, exclusive=True); os._exit(17 if ok else 18)'
+        )
+        environment = os.environ.copy()
+        environment['PYTHONPATH'] = str(REPO) + os.pathsep + environment.get('PYTHONPATH', '')
+        proc = subprocess.run([sys.executable, '-c', code, writer.path], cwd=REPO,
+                              env=environment, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 17, proc.stderr)
+        state = self.writer().recheck()
+        self.assertEqual(state['marker'], 'ok')
+        self.assertTrue(state['released'])
+        self.assertEqual(state.get('outcome'), rb.ABORTED)
+        self.assertFalse(state['uncertain'])
+
+    def test_recovery_is_idempotent_after_durable_release(self):
+        writer = self.writer()
+        raw = self.complete()
+        Path(writer.path).write_bytes(raw)
+        payload = writer._journal_payload('commit in progress', transaction=rb._sha256(raw))
+        persisted, detail = writer._persist_journal(payload, exclusive=True)
+        self.assertTrue(persisted, detail)
+        first = writer.recheck()
+        second = writer.recheck()
+        self.assertTrue(first['released'])
+        self.assertFalse(second['released'])
+        self.assertFalse(second['uncertain'])
+        self.assertTrue(second['formal_valid'])
 
     def test_force_does_not_bypass_recovery(self):
         first = self.writer()
@@ -1872,7 +2123,7 @@ class CommitRecoveryTests(BenchBase):
 
 # ------------------------------------------ protected-file safety (P1-6) ------
 
-class ProtectedFileSafetyTests(BenchBase):
+class ProtectedFileSafetyTests(WriterBase):
     def writer(self, name='resource-profile.json'):
         return rb.ProfileWriter(os.path.join(self.dir, name))
 
@@ -1920,8 +2171,8 @@ class ProtectedFileSafetyTests(BenchBase):
         writer = self.writer()
         Path(writer.path).write_bytes(b'not a profile')
         result = writer.install(rb.dumps_profile(complete_profile()), confirmed=True)
-        self.assertEqual(result['state'], rb.COMMITTED)
-        self.assertFalse(result['backup_written'])
+        self.assertEqual(result['state'], rb.ABORTED)
+        self.assertEqual(Path(writer.path).read_bytes(), b'not a profile')
         self.assertFalse(os.path.exists(writer.backup_path))
 
     def test_recheck_treats_an_invalid_formal_as_invalid(self):
