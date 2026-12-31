@@ -1,31 +1,242 @@
-# 服务异常恢复与安装失败处理
+# vps-monitor-lite
 
-本项目使用 systemd 管理 Xray 和 Node Monitor Python 面板。Cloudflared 由用户自行安装和配置。
+面向低内存 Linux VPS 的节点监控与管理面板。通过一个 HTTPS 地址登录，在主面板和详细面板之间切换。两个视图共用一个监听端口和登录会话，切换视图不会重启服务。
 
-## 当前入口与历史版本
+**V1.0 plus 正在开发，尚未通过生产验收。** 当前入口是 [`main.py`](main.py)，[`panel.py`](panel.py) 提供详细视图。仓库暂未提供从空白 VPS 到双面板的一键部署流程。旧版 `install.sh`、`update.sh` 和 `node-panel.service` 不能直接用于部署或升级到此版本。
 
-根目录保留当前安装入口 `install.sh`、更新脚本 `update.sh` 和面板源码 `panel_dual.py`（文件名使用下划线）。本次整理不改变这些文件的内容。
+- **主面板**：查看服务状态，管理密码、API Key 和加密备份，预览并确认 Xray 配置变更。
+- **详细面板**：运行网络诊断，查看可识别的 VLESS 节点，复制分享链接或按需生成 SVG 二维码。节点名称和默认面板偏好单独保存，重命名不会改写 Xray 入站配置。
 
-两份旧安装脚本按完整 Git Blob SHA 归档，内容保持不变，仅供历史查阅，不作为当前安装入口：
+主面板“plus 开发版”后的 MD5 用于区分代码版本。服务启动时依次拼接 `active.py`、`auth.py`、`function.py`、`main.py`、`panel.py`（如已安装）的文件内容计算 MD5。更新代码后重启服务并刷新页面即可核对；修改配置或登录数据不会改变这个值。
 
-| 原路径 | 归档路径（文件名包含完整 Git Blob SHA） |
+| 你想做什么 | 从这里开始 |
 | --- | --- |
-| `install-dual.sh` | [`old_version/install-dual-81bbe73b7803b77281a35e9d5679ae0676edbc0d.sh`](old_version/install-dual-81bbe73b7803b77281a35e9d5679ae0676edbc0d.sh) |
-| `install-dual.bak` | [`old_version/install-dual-36c1cc4e34413a46008ca4a1918147cd37bde4aa.bak`](old_version/install-dual-36c1cc4e34413a46008ca4a1918147cd37bde4aa.bak) |
+| 没有 systemd 或真实节点，想先运行测试 | [本地开发](#本地开发) · [试读测量报告](#试读测量报告) |
+| 已有目标服务环境，要测量或更新内存预算 | [资源预算](#资源预算) |
+| 写入中断，或遇到 `COMMIT_UNCERTAIN` | [恢复预算写入](#恢复预算写入) |
+| 已有实测预算，准备初始化、恢复或启动面板 | [启动双面板](#启动双面板) |
+| 登录异常、没有节点卡片或自检不可用 | [常见问题](#常见问题) |
+| 排查旧版服务异常或恢复中断的安装 | [旧版部署维护](#旧版部署维护) · [历史验收记录](#历史验收记录) |
 
-上述哈希是 Git Blob SHA，不是文件 SHA256；现有历史备份没有被覆盖。测试仍优先使用 `install.sh`，其旧文件回退逻辑未修改。`install.sh` 内少量历史提示仍包含 `install-dual.sh`，本次不改程序逻辑；实际运行请使用下面的 `install.sh` 命令。
+## 本地开发
 
-安装脚本 install.sh 支持三种运行模式：
+在 Linux 上进入仓库根目录。建议使用 Python 3.11 或更高版本（[CI](.github/workflows/v1-tests.yml) 使用 3.11）。服务启动时不会自动安装依赖。
 
 ```bash
-bash install.sh            正常安装（交互式）
-bash install.sh --check    只读检查当前部署状态，不修改系统
-bash install.sh --recover  在新 Shell 中恢复中断或失败的安装事务
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-v1.txt
+python main.py --help
+python resource_benchmark.py --help
 ```
 
-下面各节的命令与脚本实际实现保持一致。
+运行 Python 测试（包括资源探测与基准测试），无需先初始化面板或安装真实服务：
 
-## 1. 服务异常时如何手动恢复
+```bash
+python -m unittest discover -s tests -v
+python -O -m unittest discover -s tests -v
+```
+
+要在开发机上检查登录后的视图切换、默认面板和二维码交互，可选运行[双面板浏览器测试](tests/browser/dual_panel_smoke.py)。它使用临时认证目录和模拟服务，Playwright 和 Chromium 不在[运行依赖](requirements-v1.txt)中。
+
+```bash
+python -m pip install playwright
+python -m playwright install chromium
+python tests/browser/dual_panel_smoke.py
+```
+
+### 试读测量报告
+
+下面的示例把空目录作为测试用的文件系统根，不启动真实 scope，也不写入 `/etc`。在同一个终端逐条运行：
+
+```bash
+demo=$(mktemp -d)
+python resource_benchmark.py benchmark --root "$demo" --profile "$demo/resource-profile.json"
+python resource_benchmark.py verify --profile "$demo/resource-profile.candidate.json"
+```
+
+预期 `benchmark` 退出码为 `2`，报告显示 `candidate_written: true`、`status: incomplete`。`verify` 可以返回 `0`，因为候选文件本身有效，但它没有足够的测量证据。**不要把这个文件传给 `main.py`。** 正式测量时去掉 `--root`。
+
+## 资源预算
+
+[`ResourceGate`](function.py) 将登录和普通操作分开排队，执行备份、生成二维码或进行 Xray 自检时要为登录留出内存。缺少相应预算或内存压力过高时，面板会拒绝操作，不会为了腾出内存自动停止代理。仓库不提供通用预算值。
+
+### 确认测量环境
+
+[`resource_probe.py`](resource_probe.py) 只读采集 Linux 内存与 cgroup 信息。[`resource_benchmark.py`](resource_benchmark.py) 负责测量、校验和写入预算文件。先查看**当前进程**的环境和测量参数：
+
+```bash
+python resource_benchmark.py env
+python resource_benchmark.py benchmark --help
+```
+
+`env` 不验证目标服务。正式测量需要无 Swap 的 Linux 环境、可读的 cgroup v2 `memory.peak`、可执行的 `/usr/bin/systemd-run` 和 `/usr/bin/systemctl`，以及创建、检查、停止独立 scope 的权限。先在目标机查服务实际使用的 cgroup：
+
+```bash
+systemctl show node-panel.service --property=ControlGroup --value
+```
+
+默认 `--service-cgroup` 为 `/system.slice/node-panel.service`。若实际值不同，请在下列命令中统一替换；服务不在 `system.slice` 时还需为 `benchmark` 指定相应的 `--slice`。**如果服务 cgroup 不存在，请先由管理员准备目标服务环境。** 测量工具不会创建目标服务，当前终端的 cgroup 也不能替代目标服务。
+
+### 准备测量输入
+
+完整预算需要 **14 项本机操作和 3 项外部安装操作**，每项至少 5 个有效样本，另有空闲基线。10 项认证操作使用临时认证库；另外 4 项需要在 `./measurements/capabilities.json` 中显式启用：
+
+```json
+{
+  "xray-test": true,
+  "qr": true,
+  "diagnostics": true,
+  "module-metadata": true
+}
+```
+
+文件只接受内置操作名映射到 `true` 或 `{}`。启用后工具会执行实际操作：`xray-test` 使用 `/usr/local/bin/xray` 和 `/usr/local/etc/xray/config.json`；`qr` 还需能结合 `/etc/node-panel/panel-config.json` 识别出可分享的节点；`diagnostics` 和 `module-metadata` 需要联网。
+
+`install-panel`、`install-xray`、`install-cloudflared` 各需一份在等价环境中采集的外部测量文档。`external` 只校验已有文档，不执行安装或生成样本。单独校验时必须显式提供服务 cgroup 才能验证等价性，例如：
+
+```bash
+python resource_benchmark.py external --document ./measurements/install-panel.json \
+  --service-cgroup /system.slice/node-panel.service
+```
+
+检查输出中的 `verified` 和 `issues`。文档需包含操作名、测量环境、操作者、制品版本与摘要、逐次原始读数和完整性摘要，具体字段见 [`_validate_external()`](resource_benchmark.py)。
+
+### 生成候选文件
+
+将 `./measurements/` 替换为实际输入目录。默认输出目录 `/etc/node-panel` 必须已存在、允许运行用户写入，且路径不含符号链接。建议目录由运行用户或 root 持有，仅所有者可写。
+
+```bash
+python resource_benchmark.py benchmark \
+  --service-cgroup /system.slice/node-panel.service \
+  --capabilities ./measurements/capabilities.json \
+  --external install-panel=./measurements/install-panel.json \
+  --external install-xray=./measurements/install-xray.json \
+  --external install-cloudflared=./measurements/install-cloudflared.json
+```
+
+每次本机测量使用独立的 scope，增量为同一窗口内的 `memory.peak - 操作前的 memory.current`。内核明确不支持重置时，使用该新 scope 的历史峰值，可能包含准备开销。重置失败、压力或 OOM 事件变化、无法确认 scope 已停止时，样本不计入有效预算。真实高峰即使被标为离群值也会保留。
+
+先看 `benchmark` 的 JSON 报告，再决定下一步：
+
+| 输出 | 下一步 |
+| --- | --- |
+| `candidate_written: false` | 查看 `issues` 中的路径、权限或写入错误。即使目标路径有文件，也不能认定它是本轮结果。 |
+| `status: incomplete` | 查看 `operations` 中各项的 `status` 和 `reasons`，再核对 `cgroup_equivalence`、`rejection_reasons` 和 `issues`。补齐测量条件后重测。 |
+| `candidate_written: true` 且 `status: complete` | 对输出的 `candidate_path` 执行 `verify`。下例使用默认路径。 |
+
+完整预算还要求测量环境与服务等价，且 `reserve + 登录预算 + 最大普通操作预算 ≤ available_floor`。可用内存取主机 `MemAvailable` 和各有限额 cgroup 剩余空间的最小值，再受 200,000,000 字节应用上限约束。`available_floor` 还计入了实测波动。
+
+### 校验与提交
+
+```bash
+python resource_benchmark.py verify --profile /etc/node-panel/resource-profile.candidate.json
+```
+
+**只有 `verify` 返回 `0` 且 `status` 为 `complete` 才继续。** 确认目标服务和路径后，首次写入正式预算可执行：
+
+```bash
+python resource_benchmark.py install --candidate /etc/node-panel/resource-profile.candidate.json \
+  --profile /etc/node-panel/resource-profile.json --yes
+```
+
+这里的 `install` 只提交预算文件，会复核目标服务的环境指纹。若测量时使用了非默认的 `--service-cgroup`，提交时也要指定同一路径。替换已有的有效预算还需 `--force`，旧预算保存在同目录的 `resource-profile.json.bak` 中。`state: COMMITTED` 表示写入成功；`ABORTED` 时按 `reasons` 排查。
+
+### 恢复预算写入
+
+若返回 `COMMIT_UNCERTAIN`，暂停写入，保留正式文件、备份、`.pending`、`.uncertain` 及其临时文件，针对**正式路径**执行：
+
+```bash
+python resource_benchmark.py recheck --profile /etc/node-panel/resource-profile.json
+```
+
+`recheck` 核对日志和正式文件、备份文件的摘要。只有能确认事务结果并清除恢复标记时，才会返回 `released: true` 和 `outcome`。
+
+- `COMMITTED`：新预算已提交，无需重复安装。
+- `ABORTED`：本次未提交。尤其是首次安装中断后，要看 `formal_valid`，不能只凭 `recheck` 退出码判断已有预算可用。
+- `uncertain: true`：仍无法确认。保留现场，检查 `marker`、`formal_issues` 和 `backup_issues`。`--force` 不能绕过恢复检查。
+- `uncertain: false` 且 `released: false`：本次没有解除事务阻塞，正常重复检查也可能得到这一结果。用 `formal_valid` 确认正式预算文件是否有效。
+
+## 启动双面板
+
+准备好以下三项后，再在可信的本机终端执行示例：
+
+1. **正式预算**：`--resource-profile` 指向已提交且运行用户可读的 JSON。`main.py` 在启动时读取 `profiles` 和 `reserve`，不会替你执行上述完整校验或事务恢复。更新预算后需重新启动面板进程才能加载新值。
+2. **独立数据目录**：`--data` 用于保存认证和备份数据，由运行用户持有，权限 `0700`。首次运行可自动创建末级目录。不要复用旧面板的认证目录。
+3. **可信 HTTPS 入口**：将外部请求转发到回环 HTTP 端口，保留外部 `Host` 和浏览器的 `Origin`。`--origin` 填实际 HTTPS 来源，不带路径或末尾斜杠。示例中的域名和端口需按部署替换。
+
+在同一个 Bash 会话中设置公共参数：
+
+```bash
+panel_args=(
+  --data "$HOME/.vps-monitor-lite"
+  --resource-profile /etc/node-panel/resource-profile.json
+  --bind 127.0.0.1 --port 8787
+  --origin https://panel.example.com
+)
+```
+
+首次使用时选择一种方式准备认证数据。已有数据的日常启动跳过这一步。
+
+| 场景 | 命令 | 注意事项 |
+| --- | --- | --- |
+| 新建管理员 | `python main.py "${panel_args[@]}" --initialize` | 密码为 16 至 1024 个字符，最多 4096 字节。恢复密钥只显示一次，请单独保管。 |
+| 从外部加密备份恢复 | `python main.py "${panel_args[@]}" --restore-fresh /path/to/backup` | 仅适用于空认证库，需输入独立备份密码，旧会话失效。 |
+
+初始化或恢复成功后程序会退出。启动服务并通过配置的 HTTPS 地址访问 `/`：
+
+```bash
+python main.py "${panel_args[@]}"
+```
+
+登录后点击“切换到详细面板”，可在任一视图中设置默认面板。两个视图都在 `/`，无需另开端口或配置 `/panel` 路由。
+
+### 可选服务与权限
+
+上面的启动示例仅提供管理入口的基本参数。按实际部署决定是否启用以下功能：
+
+| 功能 | 启用条件与限制 |
+| --- | --- |
+| Xray 节点与配置 | `xray` 需在面板进程的 `PATH` 中。仅当本进程确实是 Xray 配置的唯一写入者时，才加 `--single-writer` 启用后端。`--xray-config` 默认指向 `/usr/local/etc/xray/config.json`。 |
+| 候选配置自检 | 还需 `systemd-run`、`systemctl`、管理员预建的 `--task-slice` 和实测的 `--task-memory-max`（字节）。该参数是隔离任务的内存上限，不能直接套用操作的增量预算。 |
+| Cloudflared | `--cloud-config` 指向已有配置。Tunnel 和 DNS 由管理员维护；当前版本缺少可靠的启动验证，面板会拒绝开启 Cloudflared。 |
+| 模块安装 | 下载并校验程序文件，不覆盖已有文件，不创建缺失的 systemd 单元或服务配置，也不自动启动代理。 |
+
+## 常见问题
+
+| 现象 | 优先检查 |
+| --- | --- |
+| 通过反向代理打开失败，或登录请求被拒绝 | 浏览器是否使用 `--origin` 指定的 HTTPS 地址？代理转发的 `Host` 是否保留了外部主机名和非默认端口？POST 的 `Origin` 是否与配置完全一致？ |
+| 详细面板没有节点卡片 | 先确认 Xray 后端已启用，再检查 VLESS 入站及公网地址、端口等元数据是否完整。能识别 WS、REALITY 或 XHTTP 入站不代表已验证端到端连通性。 |
+| 测量时 `xray-test` 通过，面板里仍不能自检 | 基准工具在测量 scope 内直接运行 Xray，面板则需要独立的 systemd 任务。核对[可选服务与权限](#可选服务与权限)中的后端、任务参数和运行用户权限。 |
+| 想修改面板管理端口 | 管理监听端口不能在线修改。调整启动参数 `--port` 和反向代理的上游端口后，重新启动面板。 |
+| 操作被拒绝或提示繁忙 | 检查正式预算中是否包含 `login` 和当前操作，核对内存压力、可用余量和排队情况。预算通过校验后，运行时仍会实时检查内存。 |
+| 旧版服务更新后无法启动 | 先看 systemd 的 `ExecStart`。运行 `panel.py` 的旧单元无法启动当前双面板，参阅[旧版部署维护](#旧版部署维护)。 |
+
+## 验证范围
+
+[Stage C 提交 `f1cf37a`](https://github.com/universeglitch/vps-monitor-lite/commit/f1cf37a6aa15bef18d385d59d59c0dcfc91d3a4f) 的 Python 全量回归在 Python 3.14.11 下普通模式和 `-O` 模式各执行 392 项，均通过，无跳过。测试覆盖资源采样、模拟 scope 生命周期、预算文件写入故障和临时目录中的跨进程恢复。浏览器测试和真实主机验收不计入该数字。
+
+**200,000,000 字节内存、1 vCPU、无 Swap、1 GB 磁盘是目标环境。** 真实 VPS 上的 `memory.peak`、并发负载与 OOM、systemd scope 生命周期、Xray 自检与回滚、Cloudflared 共存及断电恢复仍待验收。双面板尚未完成与 V1 原始截图的视觉比对。
+
+参阅 [V1 开发记录](V1_DEVELOPMENT.md)（双面板以文末整合更新为准）、[双面板隔离测试记录](tests/DUAL_PANEL_EVIDENCE.md) 和 [Stage C 交接记录](HANDOFF.md)。
+
+## 旧版部署维护
+
+本节适用于已使用旧版脚本部署的主机。先确认安装版本和服务入口：
+
+| 文件 | 与当前双面板的兼容性 |
+| --- | --- |
+| [`install.sh`](install.sh) | 从 `main` 下载单个 `panel.py`，生成的服务仍直接运行该文件。 |
+| [`update.sh`](update.sh) | 仍请求 `main/panel_dual.py`，当前仓库没有这个文件。 |
+| [`node-panel.service`](node-panel.service) | 直接运行 `/opt/node-panel/panel.py`，缺少统一入口及必需参数。 |
+
+不要用当前 `panel.py` 覆盖旧版独立服务。旧版安装中断时，先用匹配该部署的脚本执行 `bash install.sh --check`。仅当发现未完成或回滚失败的安装事务时，才在有 systemd 的主机上以 root 执行 `bash install.sh --recover`。这与[资源预算](#资源预算)的 `recheck` 处理的是不同事务。
+
+<details>
+<summary>旧版服务：重启、状态、日志、自动恢复与开机启动</summary>
+
+### 1. 服务异常时如何手动恢复
 
 如果发现某个服务停止或异常，可以单独重启对应服务，不需要重新运行安装脚本。
 
@@ -53,7 +264,7 @@ systemctl restart cloudflared.service
 systemctl list-units --all | grep -i cloudflared
 ```
 
-## 2. 查看服务运行状态
+### 2. 查看服务运行状态
 
 分别检查：
 
@@ -74,7 +285,7 @@ done
 
 正常运行时应显示 xray active / node-panel active。Cloudflared 由用户自行管理。
 
-## 3. 查看服务错误日志
+### 3. 查看服务错误日志
 
 查看最近 50 条日志：
 
@@ -92,7 +303,7 @@ journalctl -u cloudflared -f
 
 如果服务启动失败，应先检查日志、确认原因后再处理，不要直接删除配置文件或重新安装。
 
-## 4. 服务异常自动恢复（自愈）
+### 4. 服务异常自动恢复（自愈）
 
 Python 面板的 systemd 服务由安装脚本写入并已配置：
 
@@ -122,7 +333,7 @@ systemctl show cloudflared -p Restart -p RestartUSec
 
 注意：安装脚本不会安装、修改或覆盖 Cloudflared 的任何配置，也不会为了设置 Restart 而覆盖用户已有的 systemd 自定义配置。不要对正在主动维护的服务随意执行 stop 或 disable。
 
-## 5. 设置开机自动启动
+### 5. 设置开机自动启动
 
 检查服务是否已经启用：
 
@@ -142,7 +353,12 @@ systemctl enable cloudflared.service
 
 Cloudflared 如果不是通过 systemd 安装的，需要按照实际运行方式配置开机启动。
 
-## 6. 安装状态检查：`bash install.sh --check`
+</details>
+
+<details>
+<summary>旧版安装：状态检查、事务备份、回滚与中断恢复</summary>
+
+### 6. 安装状态检查：`bash install.sh --check`
 
 `--check` 为只读模式，只做检查，不会生成密钥、创建目录、修改权限、重启服务或删除任何文件。
 
@@ -172,7 +388,7 @@ bash install.sh --check
 - 自动回滚失败，需要人工处理
 - 检测到不完整或不一致的部署状态
 
-## 7. 安装事务备份目录内容
+### 7. 安装事务备份目录内容
 
 每次安装都会创建独立的事务目录：
 
@@ -206,7 +422,7 @@ SPECIAL:<类型>|perm=<p>|owner=<u>:<g>|mtime=<m>   FIFO/socket/设备等特殊�
 MISSING                                          路径不存在
 ```
 
-为兼容本次改动之前创建的历史事务（其指纹不含 mtime），比较指纹时若任一方缺少 mtime 字段，则忽略 mtime、仅比较其余属性。
+为兼容不含 mtime 的历史事务，比较指纹时若任一方缺少 mtime 字段，则忽略 mtime、仅比较其余属性。
 
 其中 manifest_complete 与 hashes_complete 是两个独立标记，含义不同，不能混用：
 
@@ -226,13 +442,12 @@ RESTORED   已成功恢复到安装前状态
 REMOVED    原本不存在的文件已安全移除
 ```
 
-该文件采用“临时文件 + 原子替换 + 回读校验 + 目录持久化”写入，因此任意时刻被 SIGKILL / 断电，日志要么是旧版本、要么是新版本，绝不会半写。
+恢复日志通过临时文件、原子替换、回读校验和目录同步写入。中断后仍需校验磁盘上的实际状态，真实断电恢复尚待验收。
 
 status 取值：
 
 ```text
-IN_PROGRESS            安装进行中（正常退出会改为 ROLLED_BACK 或 COMMITTED；
-                       kill -9 或断电会一直停留在此状态）
+IN_PROGRESS            安装进行中，或安装中断后尚未记录后续状态
 ROLLBACK_IN_PROGRESS   正在回滚
 ROLLBACK_FAILED        回滚失败，需要人工处理（备份保留）
 ROLLED_BACK            已成功回滚
@@ -246,14 +461,13 @@ NOT_STARTED            保留状态
 ls -ltd /var/backups/node-panel-install-* 2>/dev/null | head
 ```
 
-## 8. 安装脚本中途退出后的处理
+### 8. 安装脚本中途退出后的处理
 
 install.sh 具有安装事务备份和失败回滚机制，行为取决于退出方式：
 
-- 情况 A：脚本以错误码正常退出（例如某一步骤失败）→ 由 EXIT trap 自动回滚，恢复安装前状态，并写入 ROLLED_BACK。
+- 情况 A：安装事务中某一步失败，脚本以错误码退出 → EXIT trap 尝试自动回滚，成功后写入 ROLLED_BACK。
 - 情况 B：收到 Ctrl+C（SIGINT）或 SIGTERM → 尽力自动回滚（这两个信号可被捕获）。
-- 情况 C：kill -9（SIGKILL）→ Shell 无法捕获，自动回滚不会发生，state.txt 停留在 IN_PROGRESS。
-- 情况 D：断电 / 系统崩溃 → Shell 无法捕获，自动回滚不会发生，state.txt 停留在 IN_PROGRESS。
+- 情况 C：SIGKILL、断电或系统崩溃 → Shell 无法捕获，事务可能停在 IN_PROGRESS 或 ROLLBACK_IN_PROGRESS 等状态。
 
 无论哪种情况，都必须先人工检查，不要假设脚本已经完成回滚，也不要直接删除文件。
 
@@ -271,9 +485,9 @@ systemctl status xray node-panel --no-pager
 
 如果 `--check` 提示“安装中断，存在未完成事务”或“自动回滚失败，需要人工处理”，请使用下一节的 `--recover` 进行恢复，恢复完成前不要重新安装。
 
-## 9. 中断事务恢复：`bash install.sh --recover`
+### 9. 中断事务恢复：`bash install.sh --recover`
 
-`--recover` 可以在一个全新的 Shell 中独立运行，不依赖上一次安装进程的任何内存状态，它完全根据磁盘上的 state.txt / manifest.tsv / dirs.txt / meta.txt 来恢复。
+`--recover` 可以在新 Shell 中独立运行，依据磁盘上的事务状态、备份、清单、指纹和逐文件恢复日志判断进度。
 
 运行：
 
@@ -311,7 +525,7 @@ bash install.sh --recover   # 再恢复
 - 不是通过 rm -rf 实现
 - 如果备份不完整、备份内容与安装前指纹不一致、状态文件损坏或清单与目标不匹配，会停止并提示人工处理，不会猜测或强制恢复
 
-## 10. 为什么第二次运行安装脚本会提示已有文件？
+### 10. 为什么第二次运行安装脚本会提示已有文件？
 
 这是安装脚本的覆盖保护机制。脚本会检查以下项目：
 
@@ -335,25 +549,15 @@ Xray 用户和用户组
 
 注意：Cloudflared 属于用户外部服务，其缺失或存在都不会被判定为 Xray 安装失败。“文件存在”不等于“可以删除”，也不等于“可以覆盖”。
 
-## 11. 安全恢复和重新安装原则
+### 11. 安全恢复和重新安装原则
 
-- 情况 A：自动回滚成功（state.txt 为 ROLLED_BACK）→ 确认服务和文件已恢复到安装前状态后，可以重新运行安装脚本。
+- 情况 A：自动回滚成功（state.txt 为 ROLLED_BACK）→ 核对服务和文件是否已恢复到安装前状态，重新安装前确认脚本与面板版本匹配。
 - 情况 B：自动回滚失败（state.txt 为 ROLLBACK_FAILED）→ 先保留备份目录，用 --recover 查看，必要时人工核对，确认恢复后再重新运行。
 - 情况 C：强制终止或断电（state.txt 停留在 IN_PROGRESS）→ 先执行 --check，再执行 --recover，不要直接删除文件。
 
-严禁为了绕过覆盖保护而直接执行：
+不要为绕过覆盖保护而删除 `/usr/local/etc/xray`、`/etc/node-panel` 或 `/opt/node-panel`。这些目录可能包含正在使用的节点配置、面板认证信息和密钥。
 
-```bash
-rm -rf /usr/local/etc/xray
-rm -rf /etc/node-panel
-rm -rf /opt/node-panel
-```
-
-这些目录可能包含正在使用的节点配置、面板认证信息和密钥。
-
-核心原则：先检查（--check）、再恢复（--recover）、最后重新安装。不要用删除文件的方式绕过安装保护。
-
-## 仓库内容与凭据说明
+### 旧版部署凭据
 
 本仓库仅包含程序与模板（panel.py、node-panel.service 等），**不携带任何凭据**：
 
@@ -364,13 +568,26 @@ rm -rf /opt/node-panel
 
 因此已有登录凭据与会话无法从本仓库恢复；这些文件由部署时生成，请自行妥善保管。
 
-## 验收记录与后续待验收项目
+</details>
 
-### 记录范围与证据来源
+<details>
+<summary>更早的安装脚本归档</summary>
 
-本节记录固定版本验证结果、外部 Box 隔离测试报告、用户提供的 Podman 容器实际检查记录，以及尚未完成的真实环境验收。这里只记录事实和后续计划，不代表所有部署环境均已验收通过。
+以下文件仅供历史查阅。文件名中的哈希是 Git Blob SHA，不是文件 SHA256。
 
-本节验收对象为下述固定 commit 中的 `install.sh`；归档操作不修改该脚本或测试代码，也不扩大原验收范围。
+| 原路径 | 归档路径 |
+| --- | --- |
+| `install-dual.sh` | [`old_version/install-dual-81bbe73b7803b77281a35e9d5679ae0676edbc0d.sh`](old_version/install-dual-81bbe73b7803b77281a35e9d5679ae0676edbc0d.sh) |
+| `install-dual.bak` | [`old_version/install-dual-36c1cc4e34413a46008ca4a1918147cd37bde4aa.bak`](old_version/install-dual-36c1cc4e34413a46008ca4a1918147cd37bde4aa.bak) |
+
+</details>
+
+## 历史验收记录
+
+以下记录仅适用于提交 `475f019c04249170cf421e968d6219e2e1292933` 中的旧版 `install.sh`。外部 Box 报告使用模拟环境，Podman 容器只做了安装前检查。两者均未验证当前双面板的部署流程。
+
+<details>
+<summary>固定版本、外部 Box 报告、Podman 检查与旧版待验收清单</summary>
 
 ### 1. 固定版本、静态检查与新机器检查
 
@@ -447,13 +664,13 @@ T33–T43 边界测试在普通用户和 root 两种身份下均执行，报告�
 - 拒绝 `SERVICE` journal action。
 - 同一路径多条合法 `post` 记录仍以最后一条为准。
 
-**来源与限制：这些数据以外部 Box 环境提供的隔离测试报告归档，使用临时目录和 mock，不代表真实 systemd、真实账户管理或物理断电测试。本次 README 更新中，本助手没有独立取得 Box 原始日志，不能将上述外部报告表述为本次更新亲自复现的结果。**
+**来源与限制：** 以上数据来自外部 Box 隔离测试报告，未独立复核原始日志。测试使用临时目录和 mock，不涉及真实 systemd、真实账户管理或物理断电。
 
 外部报告给出的日志位置为 Box 内的 `/workspace/validation/final-evidence.J9pPIS/`，包括 `user-full.plain.log`、`root-full.plain.log`、实际命令及版本核对记录。这些是外部环境路径，不是仓库附件或保证长期可访问的证据存档。
 
 ### 3. Podman 容器实际检查记录
 
-日期：**2026-11-08**。以下为用户提供的容器实际检查记录；本次文档更新未另行复现该容器检查。
+日期：**2026-11-08**。以下为用户提供的容器实际检查记录，未独立复现。
 
 | 检查项 | 实际记录 |
 | --- | --- |
@@ -554,15 +771,13 @@ T33–T43 边界测试在普通用户和 root 两种身份下均执行，报告�
 
 ### 5. PANEL_URL 的版本固定问题
 
-当前 `install.sh` 的 `PANEL_URL` 指向 GitHub 的 `main` 分支，而不是固定提交。本次通过 GitHub 文件元数据和目标提交核对，目标提交与当时 `main`（`362266e46b06417108195c0569447e5431289861`）中的 `panel_dual.py` Blob SHA 相同：
+该历史版本 `install.sh` 的 `PANEL_URL` 指向 GitHub 的 `main` 分支，而不是固定提交。根据当时的核对记录，目标提交与当时 `main`（`362266e46b06417108195c0569447e5431289861`）中的 `panel_dual.py` Blob SHA 相同：
 
 ```text
 45be400e2e0cc1716b7fa99506c3868bd854498a
 ```
 
-该一致性是当时文件内容的核对结果，不保证之后的 `main` 仍然相同。安装时仍依赖可变的 `main` 引用；如果要求完全可复现，正式验收前应将面板下载地址固定到经过核对的 commit。
-
-修改 `PANEL_URL` 属于后续代码任务；本次 README 更新没有修改 `install.sh`。
+该比对只对当时的文件有效。当前 `install.sh` 请求的是 `main/panel.py`，不能沿用这条历史哈希验证。
 
 ### 6. 后续真实验收记录规范
 
@@ -581,29 +796,4 @@ T33–T43 边界测试在普通用户和 root 两种身份下均执行，报告�
 
 未执行项目保持“未验收”；失败项目必须记录原因和日志，不允许用 mock 通过结果替代真实环境验收。
 
-## V1.0 plus 开发版本（尚未完成生产验收）
-
-新模块为 `main.py`、`function.py`、`auth.py`、`active.py`，冻结的 `panel.py` 不导入、不修改。实现范围、仍未接通的服务开关/安装配方/任务 cgroup 和 UI 视觉验收限制见 [开发状态](V1_DEVELOPMENT.md)。不能将安全拒绝路径描述为完整功能。
-
-### 开发检查与运行
-
-在隔离开发环境中显式安装 `requirements-v1.txt`，运行 Python unittest；服务启动不会自动 pip 安装或升级。`main.py --help` 列出绑定地址、HTTPS Origin、端口和资源配置参数。生产启动必须绑定回环，由可信 HTTPS 入口转发，并提供管理员实测的资源预算文件；缺少预算的重操作明确拒绝，不内置伪造测量值。
-
-首次初始化使用 `--initialize`，只允许交互式本机终端；恢复密钥仅本次输出。灾难恢复使用 `--restore-fresh <外部加密包>`，仅空 vault 可恢复。数据目录不可指向旧面板认证目录，避免格式覆盖。初始化/恢复同样需要显式数据路径、端口、Origin 与资源预算参数。
-
-待实机验收：200,000,000 bytes 无 Swap 峰值、cgroup 祖先约束、OOM、代理高负载、真实 Xray 配置测试和重启回滚、Cloudflared 共存、磁盘写满/断电、UI 两张 V1 基准比对、安装更新峰值及权限部署。没有真实 VPS 测试结果。
-
-
-## plus 双面板统一入口（开发中）
-
-本轮允许修改 panel.py，主/详细面板保留独立实现，共用 main.py 的一个回环HTTP端口、一个URL、一个auth.py Session。切换仅改变页面状态，约300ms过渡；不使用iframe或/main、/panel页面路由。默认面板持久化。不能再把新的panel.py单独作为旧HTTP服务启动；旧unit/安装更新脚本未自动替换，生产部署前先审查兼容影响。
-
-已接入模块窗口、Xray参数向导与候选事务、Cloudflare手动指导、项目入站端口预览、节点命名、按需二维码。二维码首次不加载，点击才鉴权获取；不存在真实完整配置就隐藏节点。Cloudflare入口只需指向统一管理端口，不生成两套Tunnel入口。
-
-详见 [准确实现范围和限制](V1_DEVELOPMENT.md) 及 [本轮实际测试证据](tests/DUAL_PANEL_EVIDENCE.md)。模块二进制下载不等于完整unit/配置就绪；管理监听端口在线修改、真实服务安装和部分启动验证仍未完成，不能把拒绝路径算成完整功能。
-
-### 运行前提
-
-使用独立数据目录、实测resource-profile及明确HTTPS origin启动main.py；--single-writer仅在已确立唯一配置写入者时设置。Xray候选测试需要已存在的xray程序、管理员预建的任务slice和实测task-memory-max。--cloud-config只读取现有配置，程序不自动配置Tunnel。不要同时运行旧面板服务争用同一端口。所有部署切换需管理员明确执行，本轮没有安装或修改真实unit。
-
-测试环境依赖：生产只读取requirements-v1.txt固定依赖，浏览器测试另需开发环境playwright/Chromium，不是生产启动依赖。浏览器模拟测试入口为 tests/browser/dual_panel_smoke.py。真实VPS安装、服务启停、cgroup200MB峰值、端口互通、OOM、断电、自愈及V1视觉基准均待验收。
+</details>

@@ -20,7 +20,7 @@ class Memory:
     """
     def __init__(self, proc=Path('/proc'), cgroup=Path('/sys/fs/cgroup')):
         self.proc, self.cgroup = Path(proc), Path(cgroup)
-        self.previous = None
+        self.previous_events = None
         self.lock = threading.Lock()
 
     def sample(self):
@@ -57,16 +57,14 @@ class Memory:
                 cur = cur.parent
                 if self.cgroup not in (cur, *cur.parents):
                     raise Busy('invalid cgroup ancestry')
-            now = time.monotonic()
-            pressure = False
-            if self.previous:
-                at, previous, old_events = self.previous
-                old = dict((p, c) for p, c, _ in previous)
-                pressure = any(c > old.get(p, c) for p, c, _ in readings) and now - at < 10
-                pressure |= events != old_events
-            self.previous = (now, readings, events)
+            # Allocations (even sampling itself) can increase memory.current.
+            # They already reduce headroom above. Only a change in the kernel
+            # pressure counters or the observed hierarchy is a separate veto.
+            snapshot = tuple(events)
+            pressure = self.previous_events is not None and snapshot != self.previous_events
+            self.previous_events = snapshot
             return {'available': min(margins), 'pressure': pressure,
-                    'cgroups': readings, 'events': events, 'at': now}
+                    'cgroups': readings, 'events': events, 'at': time.monotonic()}
 
 
 class ResourceGate:
@@ -91,6 +89,12 @@ class ResourceGate:
             raise Busy('memory pressure; operation refused without stopping proxies')
         return s
 
+    def _check_admission(self, lane, need, login):
+        # Called with cv held. Ordinary work must always leave room for one
+        # login; a login must account for any ordinary work already admitted.
+        other = login if lane == 'normal' else self.reserved['normal']
+        self.checkpoint(need + other)
+
     @contextmanager
     def __call__(self, kind):
         lane = 'login' if kind == 'login' else 'normal'
@@ -109,17 +113,14 @@ class ResourceGate:
                     if left <= 0:
                         raise Busy('operation wait deadline exceeded')
                     self.cv.wait(left)
-                # Ordinary lane always leaves budget for one login. Already active
-                # allocations are reflected by current; reservation adds conservatism.
-                other = self.reserved['normal' if lane == 'login' else 'login']
-                extra = need + other + (login if lane == 'normal' and not self.active['login'] else 0)
-                self.checkpoint(extra)
+                self._check_admission(lane, need, login)
                 self.active[lane] = True; self.reserved[lane] = need
             finally:
                 self.waiting[lane] -= 1
                 self.cv.notify_all()
         try:
-            self.checkpoint(need)
+            with self.cv:
+                self._check_admission(lane, need, login)
             yield
         finally:
             with self.cv:

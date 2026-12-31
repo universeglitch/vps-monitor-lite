@@ -174,16 +174,13 @@ hr{border:0;border-top:1px solid #ffffff18;margin:22px 0}
 </main>
 <script>
 const $=id=>root.getElementById(id);
-const endpoint=location.pathname;
-async function request(action){return bridge.detail(action)}
-function showLogin(){bridge.expired()}
-function showDash(){}
+const actionButton=bridge.button;
+const request=action=>bridge.call('/detail',{action});
 async function refresh(){
- try{const s=await (await request('status')).json();const set=(id,v)=>{if(!$(id))return;$(id).textContent=v?'运行中':'未运行';$(id).className='value '+(v?'ok':'bad')};
+ const s=await request('status');const set=(id,v)=>{if(!$(id))return;$(id).textContent=v?'运行中':'未运行';$(id).className='value '+(v?'ok':'bad')};
  set('xray',s.xray);set('tunnel',s.tunnel);set('nodeA',s.node_a);$('nodeBTile').style.display=s.reality_enabled?'':'none';if(s.reality_enabled)set('nodeB',s.node_b);$('memory').textContent=s.memory_used+' / '+s.memory_total+' ('+s.memory_percent+'%)';
- await serviceBlock(); await ports();}catch(e){$('detailOperation').textContent=e.message}
+ await serviceBlock(); await ports();
 }
-function actionButton(label, fn){let b=document.createElement('button');b.textContent=label;b.onclick=async()=>{try{await fn()}catch(e){$('detailOperation').textContent=e.message}};return b}
 async function serviceBlock(){let state=await bridge.call('/modules',{});$('detailServices').replaceChildren();for(let m of state.modules.filter(m=>m.visible)){let row=document.createElement('div');row.className='actions';let label=document.createElement('span');label.textContent=m.name+' · '+m.state;row.append(label,actionButton(m.active?'关闭':'开启',async()=>{await bridge.toggle(m);await refresh()}));$('detailServices').append(row)}let monitor=document.createElement('div');monitor.className='actions';monitor.append(actionButton('测活：'+(state.heartbeat?'开':'关'),async()=>{await bridge.call('/heartbeat',{enabled:!state.heartbeat});await refresh()}));$('detailServices').append(monitor)}
 async function ports(){let d=await bridge.call('/ports',{});$('portList').replaceChildren();for(let p of d.ports){let row=document.createElement('div');row.className='actions';let text=document.createElement('span');text.textContent=p.name+' · '+p.port;row.append(text,actionButton('修改端口',()=>bridge.port(p)));$('portList').append(row)}}
 async function loadConfig(){let d=await bridge.call('/nodes',{});$('nodeCards').replaceChildren();$('nodesSection').classList.toggle('hidden',d.nodes.length===0);for(let node of d.nodes){let card=document.createElement('section');card.className='tile';let title=document.createElement('h3');title.textContent=node.name;let info=document.createElement('p');info.textContent=node.type+' · '+node.address+':'+node.port;card.append(title,info,actionButton('修改名称',async()=>{let name=prompt('节点显示名称',node.name);if(name===null)return;await bridge.call('/node/name',{id:node.id,name});await loadConfig()}));let cover=document.createElement('div');cover.className='qr-cover';let image=document.createElement('img');image.className='qr';image.alt='隐藏的节点二维码';let eye=actionButton('◉ 显示二维码',async()=>{if(image.hasAttribute('src')){image.removeAttribute('src');cover.classList.remove('revealed');eye.textContent='◉ 显示二维码';return}let qr=await bridge.call('/node/qr',{id:node.id});image.src='data:image/svg+xml;base64,'+qr.image;cover.classList.add('revealed');eye.textContent='◉ 隐藏二维码'});cover.append(image,eye);card.append(cover);let actions=document.createElement('div');actions.className='actions';actions.append(actionButton('复制分享链接',async()=>{let d=await bridge.call('/node/share',{id:node.id});await navigator.clipboard.writeText(d.uri)}),actionButton('下载节点配置',async()=>{let d=await bridge.call('/node/share',{id:node.id});let url=URL.createObjectURL(new Blob([d.uri+'\n'],{type:'text/plain'}));let a=document.createElement('a');a.href=url;a.download='node-'+node.id+'.txt';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}));card.append(actions);$('nodeCards').append(card)}}
@@ -200,8 +197,7 @@ const browserTargets=[
 
 async function loadVisitor(){
  try{
-  const r=await request('visitor');
-  const d=await r.json();
+  const d=await request('visitor');
   const put=(id,v)=>$(id).textContent=v||'未提供';
   put('visitorIp',d.ip);
   put('visitorCountry',d.country);
@@ -211,14 +207,14 @@ async function loadVisitor(){
   put('visitorASN',d.asn);
   put('visitorNote',d.note);
  }catch(e){
-  $('visitorNote').textContent='访客信息读取失败：'+e.message;
+  $('visitorNote').textContent='访客信息读取失败';
+  throw e;
  }
 }
 
 async function loadServerDiagnostics(){
  try{
-  const r=await request('serverdiag');
-  const d=await r.json();
+  const d=await request('serverdiag');
   const fields=[
    ['serverDns',d.dns],
    ['serverTcp',d.tcp],
@@ -236,6 +232,7 @@ async function loadServerDiagnostics(){
  }catch(e){
   $('serverHttps').textContent='检测失败';
   $('serverHttps').className='value bad';
+  throw e;
  }
 }
 
@@ -284,24 +281,28 @@ async function runBrowserChecks(){
 
 async function refreshNetwork(){
  $('networkStatus').textContent='正在执行网络诊断……';
- await Promise.all([
-  loadVisitor(),
-  loadServerDiagnostics(),
-  runBrowserChecks()
- ]);
- $('networkStatus').textContent='网络诊断完成 · '+new Date().toLocaleTimeString();
+ try{
+  await Promise.all([loadVisitor(),loadServerDiagnostics(),runBrowserChecks()]);
+  $('networkStatus').textContent='网络诊断完成 · '+new Date().toLocaleTimeString();
+ }catch(e){
+  $('networkStatus').textContent='部分诊断未完成，请稍后刷新网络诊断。';
+  throw e;
+ }
 }
 
-$('refresh').onclick=()=>{refresh();loadConfig()};
-$('refreshNetwork').onclick=refreshNetwork;
-$('logout').onclick=bridge.logout;
-$('switchMain').onclick=()=>bridge.switch('main');
-$('defaultPanel').onclick=()=>bridge.call('/preferences',{default_panel:'panel'}).then(()=>$('detailOperation').textContent='详细面板已设为默认');
-$('detailModules').onclick=bridge.modules;
-$('detailAll').onclick=bridge.all;
-refresh();loadConfig().catch(e=>{$('detailOperation').textContent=e.message});
-// Network diagnostics run once per browser session, not on every switch.
-if(!bridge.diagnosed){bridge.diagnosed=true;refreshNetwork()}
+const refreshAll=()=>Promise.all([refresh(),loadConfig()]);
+$('refresh').onclick=bridge.action(refreshAll);
+$('refreshNetwork').onclick=bridge.action(refreshNetwork);
+$('logout').onclick=bridge.action(bridge.logout);
+$('switchMain').onclick=bridge.action(()=>bridge.switch('main'));
+$('defaultPanel').onclick=bridge.action(async()=>{
+ await bridge.call('/preferences',{default_panel:'panel'});
+ $('detailOperation').textContent='详细面板已设为默认';
+});
+$('detailModules').onclick=bridge.action(bridge.modules);
+$('detailAll').onclick=bridge.action(bridge.all);
+// Only mount once; parallel failures during startup share one alert.
+Promise.all([refreshAll(),refreshNetwork()]).catch(bridge.showError);
 </script></body></html>"""
 
 def service_active(name):
@@ -530,7 +531,8 @@ def get_server_diagnostics():
     }
 
     # DNS 查询：使用 getent 并设置硬超时
-    resolved_ip = ""
+    # getent 会为同一地址列出多种套接字类型。按解析顺序每个地址族只试一次。
+    addresses = {}
     try:
         getent = shutil.which("getent")
         if not getent:
@@ -548,17 +550,16 @@ def get_server_diagnostics():
         if proc.returncode == 0:
             for line in proc.stdout.splitlines():
                 parts = line.split()
-                if not parts:
+                if len(parts) < 2 or parts[1] != "STREAM":
                     continue
                 try:
-                    ipaddress.ip_address(parts[0])
-                    resolved_ip = parts[0]
-                    break
+                    address = ipaddress.ip_address(parts[0])
                 except ValueError:
                     continue
+                addresses.setdefault(address.version, str(address))
 
         result["dns"] = (
-            "正常 · " + resolved_ip if resolved_ip
+            "正常 · " + " / ".join(addresses.values()) if addresses
             else "失败 · 未取得解析结果"
         )
     except subprocess.TimeoutExpired:
@@ -566,13 +567,20 @@ def get_server_diagnostics():
     except Exception:
         result["dns"] = "失败 · DNS 检测工具不可用"
 
-    # TCP 连接测试：直接连接 DNS 解析出的 IP，避免再次依赖域名解析
-    if resolved_ip:
-        try:
-            with socket.create_connection((resolved_ip, 443), timeout=2.5):
-                result["tcp"] = "正常 · TCP 443"
-        except Exception as exc:
-            result["tcp"] = "失败 · " + type(exc).__name__
+    # 首选地址族不可用时给另一族留出时间，共享原有 2.5 秒总时限。
+    if addresses:
+        deadline = time.monotonic() + 2.5
+        for i, (version, ip) in enumerate(addresses.items()):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                result["tcp"] = "失败 · TimeoutError"
+                break
+            try:
+                with socket.create_connection((ip, 443), timeout=remaining / (len(addresses) - i)):
+                    result["tcp"] = f"正常 · TCP 443 · IPv{version}"
+                break
+            except OSError as exc:
+                result["tcp"] = "失败 · " + type(exc).__name__
     else:
         result["tcp"] = "跳过 · DNS 未成功"
 

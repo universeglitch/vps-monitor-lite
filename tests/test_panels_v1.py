@@ -23,6 +23,40 @@ class FakeService:
     def apply_xray(self,was_active,rollback=False):self.calls.append(('apply',was_active,rollback))
     def set_service(self,name,enabled):self.calls.append((name,enabled));return {}
 
+
+class ServerDiagnosticsTests(unittest.TestCase):
+    def diagnose(self, connect):
+        self.elapsed = 0.0
+        records = ('2001:db8::1 STREAM example.test\n2001:db8::1 DGRAM\n'
+                   '2001:db8::2 STREAM\n192.0.2.1 STREAM\n')
+        with (mock.patch.object(panel, 'server_diag_cache', {}),
+              mock.patch.object(panel.shutil, 'which', return_value='/usr/bin/getent'),
+              mock.patch.object(panel.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout=records)),
+              mock.patch.object(panel.socket, 'create_connection', side_effect=connect),
+              mock.patch.object(panel.urllib.request, 'urlopen', side_effect=OSError),
+              mock.patch.object(panel.time, 'monotonic', side_effect=lambda: self.elapsed)):
+            return panel.get_server_diagnostics()
+
+    def test_unreachable_first_family_falls_back_within_tcp_deadline(self):
+        attempts = []
+        def connect(endpoint, timeout):
+            attempts.append((endpoint, timeout))
+            if endpoint[0] != '192.0.2.1':
+                self.elapsed += timeout
+                raise TimeoutError
+            return contextlib.nullcontext()
+        result = self.diagnose(connect)
+        self.assertEqual([ep for ep, _ in attempts], [('2001:db8::1', 443), ('192.0.2.1', 443)])
+        self.assertLessEqual(sum(t for _, t in attempts), 2.5)
+        self.assertTrue(result['tcp'].startswith('正常'))
+        self.assertIn('IPv4', result['tcp'])
+
+    def test_neither_family_reachable_is_not_a_success(self):
+        result = self.diagnose(TimeoutError)
+        self.assertTrue(result['dns'].startswith('正常'))
+        self.assertTrue(result['tcp'].startswith('失败'))
+
+
 class PanelTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name)
