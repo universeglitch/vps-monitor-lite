@@ -9,6 +9,7 @@ from auth import Auth
 from active import Active
 from function import Coordinator
 from main import Server, Handler
+from tests.module_store_fixture import staged_modules
 
 class WebTests(unittest.TestCase):
     def setUp(self):
@@ -61,6 +62,77 @@ class DualEntryTests(WebTests):
         self.assertEqual(self.request('/preferences',{'default_panel':'panel'},headers)[0],200)
         status,h,b=self.request('/preferences',{},headers)
         self.assertEqual(json.loads(b)['default_panel'],'panel')
+    def test_removed_visitor_action_is_rejected(self):
+        status,_,body=self.request('/detail',{'action':'visitor'},self.authenticated())
+        self.assertEqual(status,403)
+        self.assertEqual(json.loads(body)['error'],'unknown detailed operation')
+
     def test_missing_config_hides_nodes(self):
         h=self.authenticated();status,_,b=self.request('/nodes',{},h)
         self.assertEqual(status,200);self.assertEqual(json.loads(b)['nodes'],[])
+
+    def test_module_recheck_is_read_only_and_recovers_in_same_session(self):
+        from unittest import mock
+        headers = self.authenticated()
+        with staged_modules(self.s.panel_backend,self.tmp.name) as installer:
+            self.s.module_installer = installer
+            run = mock.Mock(return_value=(1,''))
+            self.s.coordinator.active.run = run
+            self.assertEqual(self.request('/modules',{})[0],403)
+            run.assert_not_called()
+            def read():
+                status,h,b = self.request('/modules',{},headers)
+                self.assertEqual(status,200)
+                self.assertEqual(h['Cache-Control'],'no-store')
+                return json.loads(b)
+            installer.c.gate.profiles.pop('install-cloudflared')
+            (installer.program_dir/'xray').touch(mode=0o700)
+            before = installer.program_dir.parent/'xray.pkg'
+            with (mock.patch.object(installer,'prepare',side_effect=AssertionError),
+                  mock.patch.object(installer.backend.store,'write',side_effect=AssertionError)):
+                unknown = read()
+                self.assertIsNone(unknown['services']['xray'])
+                self.assertTrue(unknown['modules'][3]['install_blocked'])
+                self.assertIn('install-cloudflared',unknown['modules'][3]['next'])
+                run.return_value = (0,'LoadState=not-found\nActiveState=inactive\n')
+                for item in read()['modules'][:3]:
+                    self.assertTrue(item['program_installed'])
+                    self.assertIn('xray.service',item['next'])
+                    self.assertFalse(item['visible'])
+                run.return_value = (0,'LoadState=loaded\nActiveState=active\n')
+                recovered = read()
+                self.assertTrue(recovered['services']['xray'])
+                self.assertEqual(recovered['modules'][0]['checks']['service'],'运行中')
+            self.assertEqual([call.args[0] for call in run.call_args_list],['show']*6)
+            self.assertFalse(installer.backend.permits)
+            self.assertEqual([p.name for p in installer.program_dir.iterdir()],['xray'])
+            self.assertEqual(before.read_bytes(),b'xray'*8000)
+
+    def test_module_install_requires_explicit_one_use_confirmation(self):
+        headers = self.authenticated()
+        with staged_modules(self.s.panel_backend, self.tmp.name) as installer:
+            self.s.module_installer = installer
+            def post(status, **data):
+                actual, _, body = self.request('/module/install',data,headers)
+                self.assertEqual(actual,status)
+                return json.loads(body)
+            target = installer.program_dir/'xray'
+            profiles = installer.c.gate.profiles
+            budget = profiles.pop('install-xray')
+            self.assertIn('install-xray',post(409,service='ws')['error'])
+            self.assertFalse(installer.backend.permits)
+            profiles['install-xray'] = budget
+            post(403,service='ws',directory=self.tmp.name)
+            first = post(200,service='ws')['confirmation']
+            post(403,service='ws',confirmation=first,cancel=first)
+            self.assertTrue(post(200,service='ws',cancel=first)['cancelled'])
+            post(403,service='ws',confirmation=first)
+            self.assertFalse(target.exists())
+            second = post(200,service='xhttp')['confirmation']
+            post(403,confirmation=second)
+            result = post(200,service='xhttp',confirmation=second)
+            self.assertTrue(result['program_installed'])
+            self.assertFalse(result['ready'])
+            self.assertEqual(target.read_bytes(),b'xray'*8000)
+            post(403,service='xhttp',confirmation=second)
+            post(409,service='reality')

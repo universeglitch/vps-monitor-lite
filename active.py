@@ -63,11 +63,18 @@ class Active:
     def inspect(self, name):
         if name not in UNITS:
             raise ServiceError('unsupported service')
-        rc, output = self.run('show', UNITS[name], '--property=LoadState,ActiveState,SubState,Restart', '--no-pager')
+        try:
+            rc, output = self.run('show', UNITS[name], '--property=LoadState,ActiveState,SubState,Restart', '--no-pager')
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ServiceError('service query failed') from exc
         if rc:
             raise ServiceError('service query failed')
         fields = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
-        return {'service': name, 'installed': fields.get('LoadState') == 'loaded',
+        # Only an explicit not-found proves absence. A masked or unreadable unit
+        # must not invite a second installation or enter the control set.
+        load = fields.get('LoadState') or 'unknown'
+        return {'service': name, 'load_state': load,
+                'installed': {'loaded': True, 'not-found': False}.get(load),
                 'active': fields.get('ActiveState') == 'active',
                 'state': fields.get('ActiveState', 'unknown'),
                 'substate': fields.get('SubState', 'unknown'),

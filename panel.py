@@ -75,7 +75,6 @@ def authorize(coordinator, token):
 
 # 网络诊断缓存：只存于进程内存，不写入磁盘
 diag_lock = __import__("threading").Lock()
-visitor_lookup_cache = {}
 server_diag_cache = {"at": 0, "data": None}
 
 PAGE = r"""<!doctype html>
@@ -86,69 +85,93 @@ PAGE = r"""<!doctype html>
 <meta name="theme-color" content="#11152c">
 <title>Node Monitor</title>
 <style>
+/* The shared page supplies the palette through the shadow host. */
 *{box-sizing:border-box}
-body{margin:0;min-height:100vh;color:#eef0ff;font-family:system-ui,-apple-system,sans-serif;
-background:radial-gradient(ellipse at 15% 10%,#44317d 0,transparent 42%),
-radial-gradient(ellipse at 90% 85%,#123e78 0,transparent 42%),#0b1020}
-main{width:min(900px,92%);margin:42px auto}
-.panel{background:#ffffff0d;border:1px solid #ffffff20;border-radius:22px;
-padding:24px;backdrop-filter:blur(16px);box-shadow:0 18px 55px #0005}
-h1{font-size:25px;margin:0 0 8px}
-.sub{color:#aeb8d8;font-size:13px;margin-bottom:22px}
-input{width:100%;padding:14px;border-radius:12px;border:1px solid #ffffff30;
-background:#0b1020;color:white;font-size:16px;margin:12px 0}
-button,.btn{border:0;border-radius:12px;padding:12px 16px;color:white;
-background:linear-gradient(110deg,#7855df,#277ce8);font-weight:600;
-cursor:pointer;text-decoration:none;display:inline-block}
-button.secondary,.btn.secondary{background:#ffffff16;border:1px solid #ffffff24}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
-.tile{background:#ffffff0b;border:1px solid #ffffff18;border-radius:15px;padding:16px}
-.tile small{display:block;color:#aeb8d8;margin-bottom:10px}
-.value{font-size:17px;font-weight:650}
-.ok{color:#63e6a2}.bad{color:#ff8585}
-.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:15px}
-.qr-cover{position:relative;width:228px;min-height:228px;margin:auto;background:repeating-conic-gradient(#393451 0% 25%,#24283d 0% 50%) 50%/18px 18px;border-radius:14px;display:grid;place-items:center}.qr-cover button{position:absolute;z-index:1}.qr-cover .qr{visibility:hidden;filter:blur(16px)}.qr-cover.revealed .qr{visibility:visible;filter:none}.qr-cover.revealed button{opacity:.8;bottom:0}.qr{width:210px;height:210px;object-fit:contain;background:white;padding:9px;border-radius:12px}
-.hidden{display:none}
-.value{overflow-wrap:anywhere}
-.diag-note{color:#aeb8d8;font-size:12px;line-height:1.7;margin-top:10px}
-.error{color:#ff9b9b;min-height:20px;font-size:13px}
-hr{border:0;border-top:1px solid #ffffff18;margin:22px 0}
-@media(max-width:500px){main{margin:18px auto}.panel{padding:18px}}
+.panel{display:grid;grid-template-columns:minmax(0,1fr);gap:20px;overflow-wrap:anywhere}
+.top,.brand,.actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.top{justify-content:space-between;margin-bottom:8px}.brand{gap:16px}
+.brand svg{width:52px;height:52px;padding:12px;border-radius:16px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round;background:linear-gradient(135deg,#46c1ff,#406ffb 47%,#8b4bf1);box-shadow:var(--shine)}
+h1,h2,h3{margin:0;line-height:1.35}h1{font-size:27px;letter-spacing:-.8px}h2{font-size:19px;display:flex;align-items:center;gap:10px}h3{font-size:17px}
+h2::before{content:'';width:4px;height:18px;border-radius:4px;background:linear-gradient(#6be4ff,#9462ff);box-shadow:0 0 12px #5f81ff77}
+.sub,small,.diag-note{display:block;color:var(--muted);font-size:13px;line-height:1.65}
+.sub{margin-top:4px}.diag-note{margin-top:14px}.diag-note:empty,.hidden{display:none}
+button,.btn{font:550 14px/1.5 system-ui,sans-serif;cursor:pointer;color:inherit;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:10px 15px;border-radius:12px;background:var(--tile);border:1px solid var(--edge);transition:background-color .2s,border-color .2s,transform .2s}
+button:disabled{opacity:.55;cursor:not-allowed}button:active:enabled,.btn:active{transform:scale(.98)}
+:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
+#switchMain,#detailAll,.qr-cover button{background:var(--accent);box-shadow:var(--shine);border-color:transparent}
+@media(hover:hover){button:hover:enabled,.btn:hover{background-color:#c2ceff22;border-color:#c2ceff66;filter:brightness(1.1)}}
+.glass,.summary>.tile{padding:24px;border-radius:22px;background:var(--glass);border:1px solid var(--edge);box-shadow:var(--shadow);-webkit-backdrop-filter:var(--frost);backdrop-filter:var(--frost)}
+.grid,.summary,.controls{display:grid;gap:12px;grid-template-columns:repeat(3,minmax(0,1fr))}
+.grid,.glass>.actions{margin-top:18px}
+.tile{min-width:0;border-radius:15px;border:1px solid #d2ddff21;padding:15px 17px;background:var(--tile)}
+.tile small{margin-bottom:7px}
+.value{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums}
+.ok{color:#80f0cc}.bad{color:#ffabab}
+.summary{grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:14px}
+.summary>.tile{padding:18px 20px}.summary .value{font-size:18px}
+.summary .value:not(#memory)::before{content:'';display:inline-block;width:8px;height:8px;margin:0 9px 2px 0;border-radius:50%;background:currentColor;box-shadow:0 0 10px currentColor}
+.summary .value:not(.ok,.bad,#memory)::before{color:var(--muted);box-shadow:none}
+#memory{font-size:13px;line-height:1.6}
+progress{display:block;width:100%;height:6px;margin-top:8px;appearance:none;border:none;border-radius:8px;overflow:hidden;background:#ffffff24}
+progress::-webkit-progress-bar{background:transparent}progress::-webkit-progress-value{background:var(--accent)}progress::-moz-progress-bar{background:var(--accent)}
+.controls{grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.actions{gap:10px}
+#portList,#detailServices{margin:12px 0}
+:is(#portList,#detailServices) .actions{min-height:58px;justify-content:space-between;flex-wrap:nowrap;border-bottom:1px solid #d7ddff1f;padding:7px 0;font-size:14px}
+:is(#portList,#detailServices) button{flex:none;min-width:70px;padding:8px 12px}
+#detailServices small{padding:10px 0}
+#browserChecks{grid-template-columns:repeat(4,minmax(0,1fr))}
+#nodeCards{grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr))}
+#nodeCards .tile{text-align:center}#nodeCards .actions{justify-content:center}
+#nodeCards p{color:var(--muted);font-size:14px}
+.qr-cover{position:relative;width:min(100%,228px);min-height:228px;margin:16px auto;background:repeating-conic-gradient(#393451 0% 25%,#24283d 0% 50%) 50%/18px 18px;border-radius:14px;display:grid;place-items:center}
+.qr-cover button{position:absolute}.qr-cover .qr{visibility:hidden;filter:blur(16px)}.qr-cover.revealed .qr{visibility:visible;filter:none}.qr-cover.revealed{padding-bottom:52px}.qr-cover.revealed button{bottom:4px}
+.qr{width:min(100%,210px);aspect-ratio:1;object-fit:contain;background:white;padding:9px;border-radius:12px}
+.bottom{display:flex;align-items:center;justify-content:space-between;gap:16px}.bottom button{flex:none}
+@media(max-width:930px){
+ .summary,#browserChecks{grid-template-columns:repeat(2,minmax(0,1fr))}
+ #nodeBTile:not([hidden])+.tile{grid-column:1/-1}
+ .controls{grid-template-columns:minmax(0,1fr)}
+}
+@media(max-width:760px){
+ .panel,.controls{gap:16px}.top{margin:0}.top .actions{width:100%}.top button{flex:1}.brand{gap:12px}h1{font-size:23px}h2{font-size:17px}
+ .glass{padding:16px;border-radius:20px}.grid,.summary{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+ .tile,.summary>.tile{padding:12px;border-radius:15px}.value{font-size:14px}.summary .value{font-size:16px}
+ .actions{gap:8px}.glass>.actions>*{flex:auto}.glass>.actions>button{padding-inline:10px}small,.diag-note{font-size:12px}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none}}
 </style>
 </head>
 <body><main>
 <section class="panel" id="dashboard">
-<h1>Node Monitor</h1><div class="sub">服务状态与节点配置</div><section class="tile" id="unifiedServices"><h2>主面板服务管理</h2><div id="detailServices"></div><div class="actions"><button id="detailAll">一键开关</button><button id="detailModules">模块管理</button><button id="defaultPanel">设为默认面板</button><button id="switchMain">切换面板</button></div><div id="detailOperation" class="diag-note"></div></section>
-<section class="tile"><h2>服务端口管理</h2><div id="portList"></div><small>仅列出真实配置；修改必须经过候选验证及绑定事务的重启确认。</small></section>
-
-<div class="grid">
+<div class="top">
+ <div class="brand"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><path d="M6 7h.5M6 17h.5M11 7h7m-7 10h7"/></svg>
+  <div><h1>Node Monitor</h1><div class="sub">服务状态与节点配置</div></div>
+ </div>
+ <div class="actions"><button id="refresh">刷新状态</button><button id="switchMain" title="关闭详细面板并返回主面板">返回主面板</button></div>
+</div>
+<div class="summary">
 <div class="tile"><small>Xray 服务</small><div class="value" id="xray">读取中</div></div>
 <div class="tile"><small>Cloudflare Tunnel 服务</small><div class="value" id="tunnel">读取中</div></div>
 <div class="tile"><small>入口 A · 本地监听</small><div class="value" id="nodeA">读取中</div></div>
-<div class="tile" id="nodeBTile"><small>入口 B · 本地监听</small><div class="value" id="nodeB">读取中</div></div><div class="tile"><small>内存使用</small><div class="value" id="memory">读取中</div></div>
+<div class="tile" id="nodeBTile"><small>入口 B · 本地监听</small><div class="value" id="nodeB">读取中</div></div>
+<div class="tile"><small>内存使用</small><div class="value" id="memory">读取中</div><progress id="memoryBar" max="100" aria-label="内存使用率"></progress></div>
 </div>
-<hr>
-
-  <h2 style="font-size:19px">访客网络信息</h2>
-  <div class="sub">当前打开面板的设备网络信息</div>
-  <div class="grid">
-  <div class="tile"><small>访客公网 IP</small><div class="value" id="visitorIp">读取中</div></div>
-  <div class="tile"><small>国家 / 地区代码</small><div class="value" id="visitorCountry">读取中</div></div>
-  <div class="tile"><small>所在地区</small><div class="value" id="visitorRegion">读取中</div></div>
-  <div class="tile"><small>所在城市</small><div class="value" id="visitorCity">读取中</div></div>
-  <div class="tile"><small>运营商 ISP</small><div class="value" id="visitorISP">读取中</div></div>
-  <div class="tile"><small>ASN</small><div class="value" id="visitorASN">读取中</div></div>
-  </div>
-  <div class="diag-note" id="visitorNote">位置优先读取 Cloudflare 请求头，ISP 和 ASN 由第三方查询。</div>
-
-  <hr>
-  <h2 style="font-size:19px">手机浏览器网络检测</h2>
-  <div class="sub">从当前手机直接向目标网站发起网络请求</div>
+<div class="controls">
+ <section class="glass" id="unifiedServices"><h2>服务控制</h2><div id="detailServices"></div>
+  <div class="actions"><button id="detailAll" disabled>一键开关</button><button id="detailModules">模块管理</button><button id="defaultPanel"><span id="detailOperation" aria-live="polite">设为默认面板</span></button></div>
+ </section>
+ <section class="glass"><h2>服务端口管理</h2><div id="portList"></div><small>仅列出真实配置；修改必须经过候选验证及绑定事务的重启确认。</small></section>
+</div>
+<section class="glass">
+  <h2>浏览器网络检测</h2>
+  <div class="sub">从当前设备直接向目标网站发起网络请求</div>
   <div class="grid" id="browserChecks"></div>
   <div class="diag-note">可达表示请求已完成，但浏览器无法读取跨站 HTTP 状态码；失败也可能是网站策略或浏览器限制，不代表网站一定无法打开。</div>
 
-  <hr>
-  <h2 style="font-size:19px">VPS 出站网络检测</h2>
+</section>
+<section class="glass">
+  <h2>VPS 出站网络检测</h2>
   <div class="sub">由 VPS 自身执行 DNS、TCP 和 HTTPS 检测</div>
   <div class="grid">
   <div class="tile"><small>DNS 解析</small><div class="value" id="serverDns">读取中</div></div>
@@ -164,24 +187,54 @@ hr{border:0;border-top:1px solid #ffffff18;margin:22px 0}
   <a class="btn secondary" href="https://www.speedtest.net/" target="_blank" rel="noopener noreferrer">Ookla 测速</a>
   </div>
   <div class="diag-note" id="networkStatus">登录后自动执行一次网络诊断。</div>
-  <hr>
-  <div id="nodesSection" class="hidden"><h2 style="font-size:19px">NekoBox 节点配置</h2><div class="sub">仅展示真实、完整的节点配置；二维码需点击眼睛后才从服务端获取。</div><div class="grid" id="nodeCards"></div></div>
-<hr>
-<div class="actions"><button class="secondary" id="refresh">刷新状态</button>
-<button class="secondary" id="logout">退出登录</button></div>
-<div class="sub" style="margin:18px 0 0">节点状态仅反映服务器进程和本地监听情况，不代表客户端端到端连通性。</div>
+</section>
+<section id="nodesSection" class="glass hidden"><h2>NekoBox 节点配置</h2><div class="sub">仅展示真实、完整的节点配置；二维码需点击眼睛后才从服务端获取。</div><div class="grid" id="nodeCards"></div></section>
+<div class="bottom"><small>节点状态仅反映服务器进程和本地监听情况，不代表客户端端到端连通性。</small>
+<button id="logout">退出登录</button></div>
 </section>
 </main>
 <script>
 const $=id=>root.getElementById(id);
 const actionButton=bridge.button;
 const request=action=>bridge.call('/detail',{action});
-async function refresh(){
- const s=await request('status');const set=(id,v)=>{if(!$(id))return;$(id).textContent=v?'运行中':'未运行';$(id).className='value '+(v?'ok':'bad')};
- set('xray',s.xray);set('tunnel',s.tunnel);set('nodeA',s.node_a);$('nodeBTile').style.display=s.reality_enabled?'':'none';if(s.reality_enabled)set('nodeB',s.node_b);$('memory').textContent=s.memory_used+' / '+s.memory_total+' ('+s.memory_percent+'%)';
- await serviceBlock(); await ports();
+function setStatus(id,v){
+   const el=$(id);if(!el)return;
+  if(typeof v!=='boolean'){
+   el.textContent='状态未知';el.className='value';return;
+  }
+  el.textContent=v?'运行中':'未运行';el.className='value '+(v?'ok':'bad');
 }
-async function serviceBlock(){let state=await bridge.call('/modules',{});$('detailServices').replaceChildren();for(let m of state.modules.filter(m=>m.visible)){let row=document.createElement('div');row.className='actions';let label=document.createElement('span');label.textContent=m.name+' · '+m.state;row.append(label,actionButton(m.active?'关闭':'开启',async()=>{await bridge.toggle(m);await refresh()}));$('detailServices').append(row)}let monitor=document.createElement('div');monitor.className='actions';monitor.append(actionButton('测活：'+(state.heartbeat?'开':'关'),async()=>{await bridge.call('/heartbeat',{enabled:!state.heartbeat});await refresh()}));$('detailServices').append(monitor)}
+async function refresh(){
+  const s=await request('status');
+  setStatus('nodeA',s.node_a);
+  $('nodeBTile').hidden=!s.reality_enabled;
+  if(s.reality_enabled)setStatus('nodeB',s.node_b);
+  $('memory').textContent=s.memory_used+' / '+s.memory_total+' ('+s.memory_percent+'%)';
+  $('memoryBar').value=s.memory_percent;
+ await bridge.readModules(); await ports();
+}
+function serviceBlock(state){
+ setStatus('xray',state?.services.xray);setStatus('tunnel',state?.services.cloudflared);
+ const services=$('detailServices');
+ if(!state){
+  $('detailAll').disabled=true;
+  services.textContent='状态未知，请在「模块管理」中重新检查。';
+  return;
+ }
+ const available=state.modules.filter(m=>m.visible&&m.id!=='panel');
+ services.replaceChildren();$('detailAll').disabled=!available.some(m=>m.controllable);
+ if(!available.length){
+  const hint=document.createElement('small');hint.textContent='暂无可控制的服务，请在「模块管理」中查看安装和配置状态';services.append(hint);
+ }
+ function addRow(title,action,toggle,enabled=true){
+  const row=document.createElement('div'),label=document.createElement('span');
+  row.className='actions';label.textContent=title;
+  const control=actionButton(action,async()=>{await toggle();await refresh()});
+  control.disabled=!enabled;row.append(label,control);services.append(row);
+ }
+ for(const m of available)addRow(m.name+' · '+m.state,m.controllable?(m.active?'关闭':'开启'):'只读',()=>bridge.toggle(m),m.controllable);
+ addRow('测活 · '+(state.heartbeat?'已开启':'已关闭'),state.heartbeat?'关闭':'开启',()=>bridge.call('/heartbeat',{enabled:!state.heartbeat}));
+}
 async function ports(){let d=await bridge.call('/ports',{});$('portList').replaceChildren();for(let p of d.ports){let row=document.createElement('div');row.className='actions';let text=document.createElement('span');text.textContent=p.name+' · '+p.port;row.append(text,actionButton('修改端口',()=>bridge.port(p)));$('portList').append(row)}}
 async function loadConfig(){let d=await bridge.call('/nodes',{});$('nodeCards').replaceChildren();$('nodesSection').classList.toggle('hidden',d.nodes.length===0);for(let node of d.nodes){let card=document.createElement('section');card.className='tile';let title=document.createElement('h3');title.textContent=node.name;let info=document.createElement('p');info.textContent=node.type+' · '+node.address+':'+node.port;card.append(title,info,actionButton('修改名称',async()=>{let name=prompt('节点显示名称',node.name);if(name===null)return;await bridge.call('/node/name',{id:node.id,name});await loadConfig()}));let cover=document.createElement('div');cover.className='qr-cover';let image=document.createElement('img');image.className='qr';image.alt='隐藏的节点二维码';let eye=actionButton('◉ 显示二维码',async()=>{if(image.hasAttribute('src')){image.removeAttribute('src');cover.classList.remove('revealed');eye.textContent='◉ 显示二维码';return}let qr=await bridge.call('/node/qr',{id:node.id});image.src='data:image/svg+xml;base64,'+qr.image;cover.classList.add('revealed');eye.textContent='◉ 隐藏二维码'});cover.append(image,eye);card.append(cover);let actions=document.createElement('div');actions.className='actions';actions.append(actionButton('复制分享链接',async()=>{let d=await bridge.call('/node/share',{id:node.id});await navigator.clipboard.writeText(d.uri)}),actionButton('下载节点配置',async()=>{let d=await bridge.call('/node/share',{id:node.id});let url=URL.createObjectURL(new Blob([d.uri+'\n'],{type:'text/plain'}));let a=document.createElement('a');a.href=url;a.download='node-'+node.id+'.txt';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}));card.append(actions);$('nodeCards').append(card)}}
 const browserTargets=[
@@ -194,23 +247,6 @@ const browserTargets=[
  {name:'Claude',url:'https://claude.ai/'},
  {name:'Gemini',url:'https://gemini.google.com/'}
 ];
-
-async function loadVisitor(){
- try{
-  const d=await request('visitor');
-  const put=(id,v)=>$(id).textContent=v||'未提供';
-  put('visitorIp',d.ip);
-  put('visitorCountry',d.country);
-  put('visitorRegion',d.region);
-  put('visitorCity',d.city);
-  put('visitorISP',d.isp);
-  put('visitorASN',d.asn);
-  put('visitorNote',d.note);
- }catch(e){
-  $('visitorNote').textContent='访客信息读取失败';
-  throw e;
- }
-}
 
 async function loadServerDiagnostics(){
  try{
@@ -282,7 +318,7 @@ async function runBrowserChecks(){
 async function refreshNetwork(){
  $('networkStatus').textContent='正在执行网络诊断……';
  try{
-  await Promise.all([loadVisitor(),loadServerDiagnostics(),runBrowserChecks()]);
+  await Promise.all([loadServerDiagnostics(),runBrowserChecks()]);
   $('networkStatus').textContent='网络诊断完成 · '+new Date().toLocaleTimeString();
  }catch(e){
   $('networkStatus').textContent='部分诊断未完成，请稍后刷新网络诊断。';
@@ -295,14 +331,12 @@ $('refresh').onclick=bridge.action(refreshAll);
 $('refreshNetwork').onclick=bridge.action(refreshNetwork);
 $('logout').onclick=bridge.action(bridge.logout);
 $('switchMain').onclick=bridge.action(()=>bridge.switch('main'));
-$('defaultPanel').onclick=bridge.action(async()=>{
- await bridge.call('/preferences',{default_panel:'panel'});
- $('detailOperation').textContent='详细面板已设为默认';
-});
+bridge.bindDefault('panel',$('defaultPanel'));
 $('detailModules').onclick=bridge.action(bridge.modules);
 $('detailAll').onclick=bridge.action(bridge.all);
 // Only mount once; parallel failures during startup share one alert.
 Promise.all([refreshAll(),refreshNetwork()]).catch(bridge.showError);
+return serviceBlock;
 </script></body></html>"""
 
 def service_active(name):
@@ -402,116 +436,6 @@ def get_uris():
         )
 
     return result
-
-
-def lookup_visitor_network(ip):
-    now = time.time()
-    with diag_lock:
-        cached = visitor_lookup_cache.get(ip)
-        if cached and now - cached[0] < cached[1]:
-            return dict(cached[2])
-
-    result = {
-        "country": "",
-        "region": "",
-        "city": "",
-        "isp": "",
-        "asn": ""
-    }
-
-    try:
-        req = urllib.request.Request(
-            "https://ipwho.is/" + ip,
-            headers={"User-Agent": "NodeMonitor/1.0", "Accept": "application/json"}
-        )
-        with urllib.request.urlopen(req, timeout=3) as response:
-            payload = json.loads(response.read(32768).decode("utf-8", "replace"))
-
-        if payload.get("success"):
-            conn = payload.get("connection") or {}
-            if not isinstance(conn, dict):
-                conn = {}
-
-            asn = conn.get("asn") or conn.get("asn_number") or ""
-            org = conn.get("org") or conn.get("asn_org") or ""
-
-            result["country"] = str(payload.get("country") or "")[:80]
-            result["region"] = str(payload.get("region") or "")[:100]
-            result["city"] = str(payload.get("city") or "")[:100]
-            result["isp"] = str(conn.get("isp") or "")[:120]
-
-            asn_text = ("AS" + str(asn)) if asn else ""
-            if org:
-                asn_text += (" · " if asn_text else "") + str(org)
-            result["asn"] = asn_text[:160]
-    except Exception:
-        pass
-
-    ttl = 600 if (result["isp"] or result["asn"]) else 60
-    with diag_lock:
-        if len(visitor_lookup_cache) >= 64 and ip not in visitor_lookup_cache:
-            oldest = min(visitor_lookup_cache, key=lambda key: visitor_lookup_cache[key][0])
-            visitor_lookup_cache.pop(oldest, None)
-        visitor_lookup_cache[ip] = (now, ttl, dict(result))
-
-    return result
-
-
-def get_visitor_info(handler):
-    note = (
-        "访客 IP 来自 Cloudflare CF-Connecting-IP；"
-        "ISP/ASN 及缺失的地区信息由 ipwho.is 查询。"
-        "访客公网 IP 会发送给该查询服务；查询结果仅临时缓存在 VPS 内存中。"
-    )
-
-    raw_ip = (handler.headers.get("CF-Connecting-IP") or "").strip()
-
-    try:
-        address = ipaddress.ip_address(raw_ip)
-    except ValueError:
-        return {
-            "ip": "未获取（请确认请求经 Cloudflare 代理）",
-            "country": "未提供",
-            "region": "未提供",
-            "city": "未提供",
-            "isp": "未提供",
-            "asn": "未提供",
-            "note": note
-        }
-
-    if not address.is_global:
-        return {
-            "ip": "非公网地址",
-            "country": "未提供",
-            "region": "未提供",
-            "city": "未提供",
-            "isp": "未提供",
-            "asn": "未提供",
-            "note": note
-        }
-
-    ip = str(address)
-    lookup = lookup_visitor_network(ip)
-
-    country = (handler.headers.get("CF-IPCountry") or "").strip()
-    region = (handler.headers.get("CF-Region") or "").strip()
-    city = (handler.headers.get("CF-IPCity") or "").strip()
-    region_code = (handler.headers.get("CF-Region-Code") or "").strip()
-
-    if region_code and region and region_code not in region:
-        region = region + " (" + region_code + ")"
-    elif not region:
-        region = lookup.get("region", "")
-
-    return {
-        "ip": ip,
-        "country": (country or lookup.get("country") or "未提供")[:100],
-        "region": (region or "未提供")[:120],
-        "city": (city or lookup.get("city") or "未提供")[:120],
-        "isp": lookup.get("isp") or "未获取",
-        "asn": lookup.get("asn") or "未获取",
-        "note": note
-    }
 
 
 def get_server_diagnostics():

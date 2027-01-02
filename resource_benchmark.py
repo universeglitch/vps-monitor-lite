@@ -1450,7 +1450,6 @@ class CapabilityRunner(_VaultFixture):
                                                            self.xray_config, prepared)
             elif self.op == 'diagnostics':
                 prepared['backend'] = _capability_backend(function, vault, self.gate, self.panel_config)
-                prepared['headers'] = {'CF-Connecting-IP': '1.1.1.1'}  # fixed public test address
             return prepared
 
     def invoke(self, prepared):
@@ -1471,11 +1470,7 @@ class CapabilityRunner(_VaultFixture):
             result = prepared['backend'].qr(prepared['token'], prepared['ident'])
             problem = _verify_qr(result)
         elif op == 'diagnostics':
-            backend = prepared['backend']
-            visitor = backend.detail(prepared['token'], 'visitor', prepared['headers'])
-            if visitor.get('ip') != prepared['headers']['CF-Connecting-IP'] or visitor.get('asn') in (None, '', '未获取'):
-                raise OperationFailed('visitor network lookup incomplete')
-            result = backend.detail(prepared['token'], 'serverdiag', prepared['headers'])
+            result = prepared['backend'].detail(prepared['token'], 'serverdiag')
             problem = _verify_diagnostics(result)
         else:
             raise Blocked(op + ' has no capability-driven business entry point')

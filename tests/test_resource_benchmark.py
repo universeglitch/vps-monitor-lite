@@ -1595,7 +1595,7 @@ class CapabilityTrustTests(BenchBase):
         finally:
             runner.cleanup(prepared)
 
-    def test_real_diagnostics_call_returns_visitor_info(self):
+    def test_real_diagnostics_call_checks_server_connectivity_and_egress(self):
         runner = self.runner('diagnostics')
         prepared = runner.prepare()
         try:
@@ -1665,7 +1665,7 @@ class CapabilityTrustTests(BenchBase):
         # A result for one operation is never accepted for another.
         metadata = json.loads(Path(self.panel).read_bytes())
         self.assertIsNotNone(rb._verify_qr(metadata))           # a mapping is not an SVG payload
-        self.assertIsNotNone(rb._verify_diagnostics(metadata))  # missing ip/country/note
+        self.assertIsNotNone(rb._verify_diagnostics(metadata))  # missing DNS/TCP/HTTPS checks
         import base64
         svg = base64.b64encode(b'<svg></svg>').decode('ascii')
         self.assertIsNotNone(rb._verify_diagnostics(svg))       # a string is not a diagnostics mapping

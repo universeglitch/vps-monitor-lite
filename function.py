@@ -398,15 +398,23 @@ class Discovery:
     No guesses for Cloudflared credentials/command line. Explicit config paths
     are deployment inputs. No legacy panel import and no port auto-allocation.
     """
-    def __init__(self, active, xray_config=Path('/usr/local/etc/xray/config.json'), cloud_config=None):
+    def __init__(self, active, xray_config=Path('/usr/local/etc/xray/config.json'), cloud_config=None, program_dir=None):
         self.active=active;self.xray_config=Path(xray_config)
         self.cloud_config=Path(cloud_config) if cloud_config else None
+        self.program_dir=Path(program_dir) if program_dir is not None else None
+
+    def program(self, name):
+        import shutil
+        if name not in ('xray','cloudflared'):raise AuthError('unsupported service')
+        if self.program_dir is not None and not self.program_dir.is_symlink():
+            path = self.program_dir / name
+            if not path.is_symlink() and path.is_file() and os.access(path, os.X_OK):
+                return str(path)
+        return shutil.which(name)
 
     def inspect(self, name):
-        import shutil
         from auth import loads
-        if name not in ('xray','cloudflared'):raise AuthError('unsupported service')
-        program=shutil.which(name)
+        program=self.program(name)
         unit=self.active.inspect(name)
         path=self.xray_config if name=='xray' else self.cloud_config
         missing=[]
@@ -574,12 +582,15 @@ class PanelBackend:
         return hashlib.sha256(str(identity).encode()).hexdigest()[:24]
 
     def nodes(self, token, secrets_allowed=False):
-        import uuid
-        from urllib.parse import urlencode,quote
         self.c.auth.validate(token)
         try:data=self._configuration()
         except (OSError,AuthError):return []
-        cfg=self.metadata();prefs=self.preferences(token)
+        return self._nodes_from_config(data, self.preferences(token), secrets_allowed)
+
+    def _nodes_from_config(self, data, prefs, secrets_allowed=False):
+        import uuid
+        from urllib.parse import urlencode,quote
+        cfg=self.metadata()
         cfg.update(prefs.get('node_metadata',{}))
         names=prefs['names'];out=[];seen=set()
         for inbound in data['inbounds']:
@@ -669,35 +680,183 @@ class PanelBackend:
         raw=self.store.read('xray-owned.json',missing=True)
         return loads(raw) if raw else []
 
-    def modules(self, token):
+    @staticmethod
+    def _unit_active(unit):
+        # Keep evidence of a running service even if its unit is now masked.
+        # Never turn an incomplete or transitional state into a stopped service.
+        if unit.get('error') or unit.get('state') not in (None, 'active', 'inactive', 'failed'):
+            return None
+        if unit.get('installed') is None and unit.get('active') is not True:return None
+        return unit.get('active')
+
+    def _xray_module_config(self, token):
+        """Use one read for both inbound discovery and shareable-node validation."""
+        if self.c.xray is None:
+            return set(), [], '未启用配置后端，请管理员核对 PATH 和 --single-writer'
+        try:
+            data = self._configuration()
+        except FileNotFoundError:
+            return set(), [], '找不到指定的 Xray 配置文件'
+        except (OSError, AuthError):
+            return set(), [], 'Xray 配置不可读或格式错误'
+        kinds = set()
+        for inbound in data['inbounds']:
+            if not isinstance(inbound, dict):continue
+            stream = inbound.get('streamSettings') or {}
+            if not isinstance(stream, dict):continue
+            net = stream.get('network')
+            if stream.get('security') == 'reality':
+                if net in ('raw', 'tcp'):kinds.add('reality')
+            elif net in ('ws', 'xhttp'):
+                kinds.add(net)
+        prefs = self.preferences(token)
+        try:
+            nodes = self._nodes_from_config(data, prefs)
+        except (OSError, AuthError, AttributeError, TypeError, ValueError):
+            return kinds, [], '入站或节点元数据无法读取，请管理员检查配置'
+        return kinds, nodes, ''
+
+    def _cloud_config_status(self):
+        path = self.c.discovery.cloud_config if self.c.discovery else None
+        if path is None:return False, '未识别配置 · 未指定 --cloud-config'
+        try:
+            if path.is_file() and not path.is_symlink() and path.stat().st_size > 0 and os.access(path, os.R_OK):
+                return True, '已识别配置文件，未验证内容'
+        except OSError:
+            pass
+        return False, '未识别配置 · 文件缺失、为空或不可读'
+
+    def _control_blocker(self, name, unit, running, configured, saved, managed, config_issue):
+        """Explain read-only findings without launching a test or issuing a permit."""
+        service = name + '.service'
+        if unit.get('error'):
+            return '查询失败，请管理员检查 systemd 和面板账号的查询权限。'
+        if unit.get('installed') is False:
+            return '请管理员准备 '+service+'，核对程序与配置路径并重载 systemd 后重新检查。'
+        if unit.get('installed') is not True:
+            return '请管理员核对 '+service+' 的加载状态和权限，恢复后重新检查。'
+        if running is None:
+            return '运行状态未确认，请稍后重新检查；持续异常请管理员核对 ActiveState。'
+        if unit.get('state') == 'failed':
+            return '服务失败，请管理员查看日志：journalctl -u '+service+' -n 50'
+        if name == 'cloudflared':
+            if not configured:return '请查看 Cloudflare 配置指导，由管理员核对 Tunnel、DNS 和 --cloud-config。'
+            if not running:return '面板暂无法验证 Cloudflared 启动条件，请管理员验证配置并启动后重新检查。'
+            return ''
+        if config_issue:
+            return '请管理员先核对 Xray 配置后端、文件和读取权限。'
+        if not configured and not saved:
+            return '请核对配置和节点信息，使用配置向导前先确认入站归属。'
+        if not managed:
+            return '此入站不由面板管理，请管理员核对原配置；面板不会接管。'
+        if configured and not running:
+            return '入站已存在，切换入站不能启动已停止的 Xray。请管理员验证配置并启动服务后重新检查。'
+        x = self.c.xray
+        if x is None or getattr(x, 'single_writer', False) is not True:
+            return '请管理员确认 Xray 配置的唯一写入者及 --single-writer 设置。'
+        if isinstance(self.c.gate, ResourceGate):
+            missing = [k for k in ('login','xray-test') if not self.c.gate.profiles.get(k)]
+            if not self.c.gate.reserve:missing.append('reserve')
+            if missing:return '请管理员补齐 '+ '、'.join(missing)+' 实测预算后再验证配置。'
+        if isinstance(x.test, XraySelfTest) and x.test.runner.launcher is None:
+            return '请管理员配置隔离自检所需的 --task-slice 和 --task-memory-max。'
+        return ''
+
+    def modules(self, token, installer=None):
         self.c.auth.validate(token)
         state=self.c.active.snapshot();mods=[]
-        try:data=self._configuration();inbounds=data['inbounds']
-        except (OSError,AuthError):inbounds=[]
-        kinds={'ws':False,'xhttp':False,'reality':False}
-        valid_kinds={n['type'] for n in self.nodes(token)}
-        for i in inbounds:
-            if not isinstance(i,dict):continue
-            ss=i.get('streamSettings') or {}
-            net=ss.get('network');security=ss.get('security','none')
-            if net=='ws' and security!='reality':kinds['ws']=True
-            if net=='xhttp' and security!='reality':kinds['xhttp']=True
-            if net in ('raw','tcp') and security=='reality':kinds['reality']=True
+        kinds,nodes,config_issue = self._xray_module_config(token)
+        valid_kinds={n['type'] for n in nodes}
+        owned = self.owned()
         from auth import loads
         disabled_raw=self.store.read('disabled-inbounds.json',missing=True)
         disabled=loads(disabled_raw) if disabled_raw else {}
+        programs = {}
+        if self.c.discovery:
+            programs = {name: bool(self.c.discovery.program(name)) for name in ('xray','cloudflared')}
+
+        install_issues = {}
+        services = {name:self._unit_active(state['services'].get(name, {})) for name in ('xray','cloudflared')}
+
+        def add_module(kind, label, configured, config_text, saved=False, invalid=False, managed=False):
+            name = 'cloudflared' if kind=='cloudflared' else 'xray'
+            unit = state['services'].get(name, {})
+            running = services[name]
+            loaded = unit.get('installed')
+            available = loaded is True and running is not None
+            program = programs.get(name, loaded is True)
+            # A running unit may use an absolute executable outside our search paths.
+            installed = program or running is True
+            if loaded is False and program:
+                status = '程序已安装，缺少 systemd 服务单元'
+            elif running is None:
+                status = ('程序已安装，' if program else '未检测到程序，') + 'systemd 服务状态未知'
+            elif not installed:
+                status = '已有 systemd 服务，未检测到程序' if loaded else '未安装'
+            elif unit.get('state') == 'failed':
+                status = '服务失败'
+            elif saved and not configured:
+                status = '已停止'
+            elif invalid:
+                status = '配置错误'
+            elif name=='cloudflared' and running and not configured:
+                status = '正在运行，未识别配置'
+            elif name=='xray' and config_issue:
+                status = '未识别配置'
+            elif not configured:
+                status = '已安装但未配置'
+            elif running:
+                status = '正在运行'
+            else:
+                status = '已配置但未启动'
+            if program and not available:
+                if configured:
+                    status += ' · 已识别配置'
+                elif saved:
+                    status += ' · 已保存停用配置'
+                elif invalid:
+                    status += ' · 配置错误'
+                else:
+                    status += ' · 未识别配置'
+            unit_text = {True:'已加载', False:'未找到', None:'状态未知'}[loaded]
+            if unit.get('error'):unit_text = '查询失败'
+            elif unit.get('load_state') == 'masked':unit_text = '已屏蔽'
+            run_text = {True:'运行中', False:'未运行', None:'状态未知'}[running]
+            if unit.get('state') == 'failed':run_text = '服务失败'
+            if not installed:
+                if name not in install_issues:
+                    install_issues[name] = installer.installation_issue(name) if installer else ''
+                blocker = install_issues[name] or '确认管理员已预置程序包和实测预算后，点击「安装」。仅发布程序文件。'
+            elif not program:
+                blocker = '服务正在运行，请管理员核对服务使用的程序路径，无需重复安装。'
+            else:
+                blocker = self._control_blocker(name, unit, running, configured, saved, managed, config_issue)
+            action = '关闭此服务' if name=='cloudflared' else ('恢复此入站' if saved else '关闭此入站')
+            checks = {'program':('Xray' if name=='xray' else 'Cloudflared') + (' · 已安装' if program else ' · 未检测到'),
+                      'unit':name+'.service · '+unit_text, 'config':config_text, 'service':run_text}
+            mods.append({'id':kind, 'name':label, 'state':status, 'installed':installed,
+                          'program_installed':program, 'unit_installed':loaded,
+                          'configured':configured, 'active':running and (configured or name=='cloudflared'),
+                          'checks':checks, 'next':blocker or '可在「服务控制」中'+action+'。',
+                          'install_blocked':bool(install_issues.get(name)), 'controllable':not blocker,
+                          'visible':installed and available and (configured or saved)})
+
         for kind,label in [('ws','WS + TLS'),('xhttp','XHTTP'),('reality','REALITY (RAW/TCP)')]:
-            unit=state['services'].get('xray',{});configured=kinds[kind] and kind in valid_kinds
-            saved={'ws':'vps-monitor-ws','xhttp':'vps-monitor-xhttp','reality':'vps-monitor-reality'}[kind] in disabled
-            st='未安装' if not unit.get('installed') else '已停止' if saved and not configured else '配置错误' if kinds[kind] and not configured else '已安装但未配置' if not configured else '正在运行' if unit.get('active') else '已配置但未启动'
-            mods.append({'id':kind,'name':label,'state':st,'active':bool(configured and unit.get('active')),'visible':bool((configured or saved) and unit.get('installed')),'configured':configured,'installed':bool(unit.get('installed'))})
-        cloud=state['services'].get('cloudflared',{});configured=False
-        if self.c.discovery and self.c.discovery.cloud_config:
-            path=self.c.discovery.cloud_config;configured=path.is_file() and not path.is_symlink() and path.stat().st_size>0
-        mods.append({'id':'cloudflared','name':'Cloudflared','installed':bool(cloud.get('installed')),'configured':configured,'visible':bool(cloud.get('installed') and configured),'active':bool(cloud.get('active')),'state':'未安装' if not cloud.get('installed') else '已安装但未配置' if not configured else '正在运行' if cloud.get('active') else '已停止'})
+            tag='vps-monitor-'+kind
+            configured=kind in valid_kinds
+            saved=tag in disabled and kind not in kinds and not config_issue
+            invalid=kind in kinds and not configured
+            managed=tag in owned and (saved or any(n['tag']==tag and n['type']==kind for n in nodes))
+            if config_issue:config_text='未识别配置 · '+config_issue
+            elif invalid:config_text='配置错误 · 请核对入站和节点元数据'
+            elif saved:config_text='已保存停用配置'
+            elif configured:config_text='已识别配置' if managed else '已识别配置 · 用户管理'
+            else:config_text='未识别配置 · 未找到此类入站'
+            add_module(kind,label,configured,config_text,saved,invalid,managed)
+        add_module('cloudflared','Cloudflared',*self._cloud_config_status())
         installed=(Path(__file__).with_name('panel.py')).is_file()
         mods.append({'id':'panel','name':'详细面板','installed':installed,'configured':installed,'visible':installed,'active':installed,'state':'正在运行' if installed else '未安装'})
-        return {'modules':mods,'heartbeat':state['heartbeat']}
+        return {'modules':mods,'heartbeat':state['heartbeat'],'services':services}
 
     def guide(self, token):
         self.c.auth.validate(token)
@@ -707,13 +866,9 @@ class PanelBackend:
                 'panel_rule':'面板域名 -> HTTP -> 127.0.0.1:'+str(self.port or '$PANEL_PORT'),
                 'note':'请在 Cloudflare Zero Trust 控制台自行配置；程序不会修改 Tunnel、DNS 或账户。'}
 
-    def detail(self, token, action, headers):
+    def detail(self, token, action):
         import panel
         panel.authorize(self.c,token)
-        if action=='visitor':
-            class Request:pass
-            req=Request();req.headers=headers
-            with self.c.gate('diagnostics'):return panel.get_visitor_info(req)
         if action=='serverdiag':
             with self.c.gate('diagnostics'):return panel.get_server_diagnostics()
         if action=='status':
@@ -722,7 +877,8 @@ class PanelBackend:
             for line in Path('/proc/meminfo').read_text().splitlines():
                 k,v=line.split(':',1);mem[k]=int(v.split()[0])
             total=mem.get('MemTotal',0);used=max(0,total-mem.get('MemAvailable',0))
-            return {'xray':state['services'].get('xray',{}).get('active',False),'tunnel':state['services'].get('cloudflared',{}).get('active',False),
+            return {'xray':self._unit_active(state['services'].get('xray',{})),
+                    'tunnel':self._unit_active(state['services'].get('cloudflared',{})),
                     'node_a':any(n['type']=='ws' and panel.port_active(n['listen_port']) for n in nodes),
                     'node_b':any(n['type']=='reality' and panel.port_active(n['listen_port']) for n in nodes),
                     'reality_enabled':any(n['type']=='reality' for n in nodes),
@@ -751,21 +907,16 @@ class PanelBackend:
         return r
 
     def prepare_service(self, token, ident, enabled):
-        from auth import loads,dumps
+        from auth import loads
         if type(enabled) is not bool:raise AuthError('invalid switch value')
         modules=self.modules(token)['modules']
-        selected=[m for m in modules if (m['id']==ident or ident=='all') and m['visible'] and m['id']!='panel']
-        # Previously disabled owned inbounds have valid saved definitions.
-        saved_raw=self.store.read('disabled-inbounds.json',missing=True)
-        saved=loads(saved_raw) if saved_raw else {}
-        if enabled:
-            for k,tag in [('ws','vps-monitor-ws'),('xhttp','vps-monitor-xhttp'),('reality','vps-monitor-reality')]:
-                if (ident in (k,'all')) and tag in saved and not any(m['id']==k for m in selected):
-                    selected.append({'id':k,'name':k,'active':False,'visible':True})
+        selected=[m for m in modules if (m['id']==ident or ident=='all') and m.get('controllable') and m['active']!=enabled]
         if not selected:raise AuthError('no configured services selected')
         xray_selected=[m for m in selected if m['id'] in ('ws','xhttp','reality')]
         cloud_selected=[m for m in selected if m['id']=='cloudflared']
         if xray_selected:
+            saved_raw=self.store.read('disabled-inbounds.json',missing=True)
+            saved=loads(saved_raw) if saved_raw else {}
             data=self._configuration();bytag={i.get('tag'):i for i in data['inbounds'] if i.get('tag')}
             replacements={};new_saved=dict(saved)
             for m in xray_selected:
@@ -963,6 +1114,10 @@ class PanelBackend:
         return result
 
 
+class InstallUnavailable(AuthError):
+    """An operator prerequisite is missing; retrying the same request cannot fix it."""
+
+
 class ModuleInstaller:
     """Built-in official release sources; no remotely downloaded shell execution.
 
@@ -974,10 +1129,132 @@ class ModuleInstaller:
              'cloudflared':('cloudflare/cloudflared','cloudflared-linux-amd64','cloudflared-linux-arm64')}
     PANEL_SHA256='214fcbc66f104aa7fbe6caea2f4e3c7ff6f9ee5c00134dcf9eb447daaebba771'
     LIMIT=50*1024*1024
+    STORE_UID = 0
 
-    def __init__(self, backend, runner, program_dir=Path('/usr/local/bin')):
+    @staticmethod
+    def store_bin(store):
+        if (not isinstance(store, dict) or not isinstance(store.get('directory'), str)
+                or '\0' in store['directory'] or not isinstance(store.get('releases'), dict)):
+            raise InstallUnavailable('模块暂存清单格式错误。')
+        root = Path(store['directory'])
+        if not root.is_absolute() or '..' in root.parts or root == root.parent:
+            raise InstallUnavailable('模块暂存目录必须是独立的绝对路径。')
+        return root / 'bin'
+
+    def __init__(self, backend, runner, program_dir=Path('/usr/local/bin'), *, store=None):
         self.backend,self.c,self.runner=backend,backend.c,runner
-        self.program_dir=Path(program_dir)
+        self.store = store
+        self.program_dir = self.store_bin(store) if store is not None else Path(program_dir)
+
+    @classmethod
+    def _name(cls, service):
+        if service in ('ws','xhttp','reality'):
+            return 'xray'
+        if service not in (*cls.SOURCES,'panel'):
+            raise AuthError('unsupported module')
+        return service
+
+    @classmethod
+    def _asset(cls, name):
+        import platform
+        arch = platform.machine()
+        if arch not in ('x86_64','aarch64'):
+            raise InstallUnavailable('当前 CPU 架构没有可用的模块包。')
+        return cls.SOURCES[name][1 if arch=='x86_64' else 2]
+
+    @contextmanager
+    def _package(self, name):
+        """Validate the admin's pinned release against the actual opened file."""
+        import re, stat
+        asset = self._asset(name)
+        root = self.program_dir.parent
+        rec = self.store['releases'].get(name, {})
+        if (not isinstance(rec, dict) or rec.get('asset') != asset
+                or not isinstance(rec.get('version'), str)
+                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}',rec['version'])
+                or any(not isinstance(rec.get(k), str) or not re.fullmatch('[0-9a-f]{64}',rec[k])
+                       for k in ('sha256','binary_sha256'))
+                or type(rec.get('size')) is not int or not 0 < rec['size'] <= self.LIMIT
+                or (name == 'cloudflared' and rec['sha256'] != rec['binary_sha256'])):
+            raise InstallUnavailable('当前架构缺少经过隔离验证的模块版本。')
+        try:
+            parent = root.lstat()
+            dest = self.program_dir.lstat()
+            if (root.resolve(strict=True) != root or not stat.S_ISDIR(parent.st_mode)
+                    or parent.st_uid != self.STORE_UID or parent.st_mode & 0o022
+                    or not stat.S_ISDIR(dest.st_mode) or dest.st_uid != os.geteuid()
+                    or stat.S_IMODE(dest.st_mode) != 0o700):
+                raise InstallUnavailable('模块暂存目录须由管理员维护，bin 须由面板用户独占（0700）。')
+            fd = os.open(root / (name+'.pkg'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except (OSError, RuntimeError):
+            raise InstallUnavailable('无法打开固定暂存目录或模块包，请管理员核对。') from None
+        with os.fdopen(fd, 'rb') as source:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != self.STORE_UID
+                    or stat.S_IMODE(st.st_mode) != 0o444 or st.st_size != rec['size']):
+                raise InstallUnavailable('暂存包须为管理员持有的只读普通文件（0444），大小与清单一致。')
+            url = 'https://github.com/'+self.SOURCES[name][0]+'/releases/download/'+rec['version']+'/'+asset
+            yield source, {'name':name, 'asset':asset, 'version':rec['version'], 'url':url,
+                           'digest':rec['sha256'], 'size':rec['size'], 'binary_sha256':rec['binary_sha256']}
+
+    def _check_target(self, name):
+        import shutil
+        directory = Path(__file__).parent if name=='panel' else self.program_dir
+        target = directory / ('panel.py' if name=='panel' else name)
+        if os.path.lexists(target) or (name!='panel' and shutil.which(name)):
+            raise InstallUnavailable('模块程序已存在，不会重复安装或覆盖。')
+        if not os.access(directory,os.W_OK|os.X_OK):
+            raise InstallUnavailable('模块安装目录不可写。')
+        if shutil.disk_usage(directory).free < self.LIMIT*3:
+            raise InstallUnavailable('安装目录可用空间不足 150 MiB。')
+        return target
+
+    def _publish_package(self, token, record):
+        """Copy and hash the measured bytes before publishing a non-overwriting link."""
+        import tempfile
+        release = record['release']
+        name = release['name']
+        with self._package(name) as (inp, current):
+            if current != release or record['directory'] != self.program_dir:
+                raise InstallUnavailable('模块版本或安装位置已改变，请重新确认。')
+            target = self._check_target(name)
+            with tempfile.NamedTemporaryFile(dir=self.program_dir,prefix='.install-') as out:
+                self._copy_verified(inp, out, release)
+                os.fchmod(out.fileno(),0o700)
+                os.fsync(out.fileno())
+                self.c.gate.checkpoint()
+                if self.c.auth.validate(token)!=record['epoch'] or time.monotonic()>=record['expires']:
+                    raise AuthError('安装确认已失效，请重新确认。')
+                try:
+                    os.link(out.name,target,follow_symlinks=False)
+                except FileExistsError:
+                    raise InstallUnavailable('程序路径已存在，拒绝覆盖。') from None
+            directory = os.open(self.program_dir,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            try:os.fsync(directory)
+            finally:os.close(directory)
+        label = 'Xray' if name=='xray' else 'Cloudflared'
+        return {'program_installed':True,'version':release['version'],'ready':False,
+                'next':'已安装 '+label+' '+release['version']+' 程序。请核对 systemd 服务及配置，未自动启动。'}
+
+    def _copy_verified(self, inp, out, release):
+        import hashlib
+        digest = hashlib.sha256()
+        size = release['size']
+        os.posix_fadvise(inp.fileno(),0,0,os.POSIX_FADV_RANDOM)
+        while out.tell() < size:
+            self.c.gate.checkpoint()
+            block = inp.read(min(131072,size-out.tell()))
+            if not block:break
+            out.write(block)
+            digest.update(block)
+            # Both the source and destination page cache count towards the VPS limit.
+            if out.tell() % 2097152 == 0 or out.tell() == size:
+                out.flush()
+                os.fsync(out.fileno())
+                for stream in (inp,out):
+                    os.posix_fadvise(stream.fileno(),0,0,os.POSIX_FADV_DONTNEED)
+        if out.tell()!=size or inp.read(1) or digest.hexdigest()!=release['binary_sha256']:
+            raise InstallUnavailable('模块程序摘要校验失败，未安装。')
 
     def _download(self,url,destination,limit):
         import urllib.request,urllib.parse
@@ -1008,20 +1285,21 @@ class ModuleInstaller:
             output.flush();os.fsync(output.fileno())
         if total==0:raise AuthError('empty module download')
 
-    def prepare(self,token,name):
-        import platform,tempfile,hashlib
+    def prepare(self,token,service):
+        import tempfile
         from auth import loads
         self.c.auth.validate(token)
-        if name in ('ws','xhttp','reality'):name='xray'
-        if name not in (*self.SOURCES,'panel'):raise AuthError('unsupported module')
+        name = self._name(service)
         if name=='panel':
             # Match the reviewed integration revision, never fetch mutable main.
             release={'name':name,'url':'https://raw.githubusercontent.com/universeglitch/vps-monitor-lite/b090bc233945d7c436c1e692b72265b139488478/panel.py',
                      'digest':self.PANEL_SHA256,'asset':'panel.py'}
+        elif self.store is not None:
+            with self.c.gate('module-metadata'), self._package(name) as (_, release):
+                return self._offer(token, service, release)
         else:
-            arch=platform.machine()
-            if arch not in ('x86_64','aarch64'):raise AuthError('unsupported CPU architecture')
-            repo,amd,arm=self.SOURCES[name];asset=amd if arch=='x86_64' else arm
+            # The metadata benchmark still queries the official upstream sources.
+            repo,asset=self.SOURCES[name][0],self._asset(name)
             with self.c.gate('module-metadata'),tempfile.TemporaryDirectory(prefix='vps-module-meta-') as tmp:
                 path=Path(tmp)/'release.json';self._download('https://api.github.com/repos/'+repo+'/releases/latest',path,262144)
                 metadata=loads(path.read_bytes())
@@ -1031,15 +1309,70 @@ class ModuleInstaller:
             if not __import__('re').fullmatch('sha256:[0-9a-f]{64}',digest):raise AuthError('official release lacks verifiable SHA256 digest')
             if type(a.get('size')) is not int or not 0<a['size']<=self.LIMIT:raise AuthError('release size unsupported')
             release={'name':name,'url':a['browser_download_url'],'digest':digest[7:],'asset':asset,'version':metadata.get('tag_name')}
-        permit=self.backend._permit(token,{'op':'install','release':release})
-        return {'confirmation':permit,'missing':['module components'],'source':release['url'],'version':release.get('version'),'sha256':release['digest'],
-                'warning':'只安装已校验模块，不覆盖配置或旧服务；缺少 systemd unit/配置时仍需完成配置，安装不会自动启动代理。'}
+        return self._offer(token,service,release)
 
-    def execute(self,token,confirmation):
-        import tempfile,hashlib,zipfile,shutil,stat
-        r=self.backend._consume(token,confirmation)
-        if r['op']!='install':raise AuthError('confirmation type mismatch')
+    def _offer(self, token, service, release):
+        name = release['name']
+        missing = [{'xray':'Xray 程序','cloudflared':'Cloudflared 程序','panel':'详细面板文件'}[name]]
+        if self.store is not None and name != 'panel':
+            modules = [m for m in self.backend.modules(token)['modules']
+                       if m['id']==service or (service=='xray' and self._name(m['id'])=='xray')]
+            if any(m['installed'] for m in modules):
+                raise InstallUnavailable('模块程序已存在，不会重复安装或覆盖。')
+            unit = modules[0]['unit_installed']
+            if unit is not True:
+                missing.append('systemd 服务单元' if unit is False else 'systemd 服务状态待核对')
+            if not any(m['configured'] for m in modules):
+                missing.append(('Xray' if service=='xray' else modules[0]['name'])+' 配置（未识别）')
+        permit = self.backend._permit(token, {'op':'install', 'service':service, 'release':release,
+                                              'directory':self.program_dir})
+        return {'confirmation':permit,'missing':missing,'source':release['url'],'version':release.get('version'),
+                'sha256':release['digest'], 'binary_sha256':release.get('binary_sha256'),
+                'warning':'只安装程序文件，不创建服务、不改写配置，也不会自动启动代理。'}
+
+    def preflight(self, service):
+        """Check HTTP installation prerequisites before issuing any confirmation."""
+        name = self._name(service)
+        required = ['install-'+name] if name=='panel' else ['module-metadata','install-'+name]
+        missing = [key for key in [*required,'login'] if not self.c.gate.profiles.get(key)]
+        if not self.c.gate.reserve:missing.append('reserve')
+        if missing:raise InstallUnavailable('缺少实测安装预算：'+ '、'.join(missing)+'。请管理员完成测量后再安装。')
+        if name!='panel' and self.store is None:
+            raise InstallUnavailable('请管理员先配置经过隔离验证的模块暂存清单。')
+        self._check_target(name)
+
+    def installation_issue(self, name):
+        """Read-only prerequisites for a missing program. Never calls prepare()."""
+        try:
+            self.preflight(name)
+            with self._package(name):
+                return ''
+        except InstallUnavailable as exc:
+            return str(exc)
+        except OSError:
+            return '无法检查暂存目录，请管理员核对路径和权限。'
+
+    def _consume(self, token, confirmation, service):
+        if not isinstance(confirmation, str):raise AuthError('invalid confirmation')
+        record = self.backend._consume(token, confirmation)
+        if record['op']!='install':raise AuthError('confirmation type mismatch')
+        if service is not None and record['service']!=service:
+            raise AuthError('module confirmation mismatch')
+        return record
+
+    def cancel(self, token, confirmation, service):
+        self._consume(token, confirmation, service)
+        return {'cancelled':True}
+
+    def execute(self,token,confirmation,service=None):
+        r = self._consume(token,confirmation,service)
         release=r['release'];name=release['name']
+        if 'binary_sha256' in release and self.store is None:
+            raise InstallUnavailable('模块暂存清单不可用，请重新确认。')
+        if name!='panel' and self.store is not None:
+            with self.c.gate('install-'+name):
+                return self._publish_package(token,r)
+        import tempfile,hashlib,zipfile,shutil,stat
         with self.c.gate('install-'+name),tempfile.TemporaryDirectory(prefix='vps-module-') as tmp:
             if shutil.disk_usage(self.program_dir if name!='panel' else Path(__file__).parent).free < self.LIMIT*3:
                 raise Busy('insufficient staging/rollback disk margin')

@@ -1,100 +1,147 @@
-# Stage C 修复交接记录
+# VPS Monitor Lite · 开发交接
 
-## 工作区与权限状态
+更新：2027-01-02 ｜ V1.0 plus 开发版 ｜ 最近发布到 NAT 测试子机，尚未通过生产验收
 
-- 工作区：`/workspace/vps-monitor-lite-stage-c`
-- 分支：`main`；GitHub：`universeglitch/vps-monitor-lite`。本次回归与提交基线为 `4880b66357f51236d4ff91f9a05aff16b46bbf6f`，由 `34af01e` 快进到远端已有的 `4880b66`（仅 `LICENSE` → `LI`）。
-- 之前的 Stage C 修改已按用户要求提交并推送；原远程 main 已备份到 `bak1230`（`6d3d01b`）。清理 Trae 分支后，原工作区 `/workspace/vps-monitor-lite` 停留在 `c1a8c7d`（detached HEAD）。
-- 本轮完成阶段 B 全量回归。用户本次授权在回归后将下列三个文件一并提交并推送至 GitHub `main`。下次以 `git log -1 --oneline` 和 `git ls-remote origin refs/heads/main` 核对最新状态。
-- `README.md` 是既有的本地修改，保留在工作区，不纳入本次提交。原先 `D LICENSE` 已与远端变更一致，`LI` 来自远端基线。
-- 工作节奏：每会话完成一个可独立验证的子任务即停。调用、助手轮数或上下文任一达到上限的 75% 时，先完成当前验证，更新本文件并提醒用户新开会话。
+**当前产品 P0：配置、启动与状态核验。** 「模块管理」的缺项提示和只读复查已部署到 NAT 测试子机。下一步处理「受管入站已存在，但 Xray 服务已停止」的启动确认与结果复查。
 
-## Stage C 提交范围（相对 `4880b66`）
+**Resource Profile V1 的发布阻塞在阶段 C。** 本地回归通过，正式测量、外部安装证据和恢复边界仍待复核。若接手的是资源专项，先做[阶段 C 下一步](#阶段-c-下一步)，通过退出条件后再推进 D → E → F。
 
-- `resource_benchmark.py`
-- `tests/test_resource_benchmark.py`
-- 本交接文件 `HANDOFF.md`
+## 接手先看
 
-冻结文件检查结果：`resource_probe.py`、`tests/test_resource_probe.py`、安装/更新脚本、systemd service、认证及业务主文件、CI 文件均没有本轮 diff。
+**新会话直接复制[对应场景的提示词](#可复制的提示词)。** 默认先读本页，再按任务查相关章节。能访问工作区的 AI 可以自行读取文件；没有文件访问权限时，先提供本页和任务相关的文档、代码或 diff。
 
-## 已完成的代码修复
+| 文件 | 什么时候读 | 什么时候更新 |
+| --- | --- | --- |
+| `HANDOFF.md`（本页） | 每次开工，确认当前状态、优先级和限制 | 交接时刷新基线、阻塞和下一步，保留一个可执行的首要任务 |
+| [ROADMAP.md](ROADMAP.md) | 选任务、明确范围和验收标准 | 计划调整或验收状态变化时；有证据才勾选 |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | 改代码前查入口、调用链和数据归属 | 模块职责、接口、存储或资源规则改变时 |
+| [CHANGELOG.md](CHANGELOG.md) | 排查回归、了解某个版本改了什么 | 功能或修复落地后追加日期、影响和版本，标明本地或已部署 |
+| [TEST_REPORT.md](TEST_REPORT.md) | 选回归命令、查已有证据和测不到的项目 | 测试后记录环境、命令、结果和阻塞；区分本地、模拟和实机 |
+| [DEPLOYMENT.md](DEPLOYMENT.md) | 上线前核对目标、版本、备份和回退方法 | 部署流程改变时更新说明；实际发布或回退后追加记录 |
 
-### 测量与统计
+首次搭环境另看 [README.md](README.md#本地开发)。`plan.md`、`road.md` 和旧交接归档用于追溯原始要求，不作为新会话的执行指令。
 
-- `compute_increment()` 对 `final_peak < pre_current` 改为拒绝，不再把异常/重置计数器压成零。
-- `run_scope_operation()` 保留同一 scope 的 pre-current、内核 `memory.peak`、reset 状态、unit、boundary 和最终 envelope 证据。
-- 读取并比较 cgroup `memory.events`，压力/OOM/层级变化时样本无效。
-- memory.peak reset 失败不再静默当作成功；仅明确不支持的情况保留 `unsupported` 状态。
-- `summarize_operation()` 和外部测量不再用 Tukey 删除真实高峰；原始样本全部进入保守预算，离群信息只作诊断，避免重复过滤和低估预算。
-- `MeasurementSession` 对 fixture 构造失败、缺少依赖和坏 scope 证据按 BLOCKED/ERROR 记录，不中断整轮而误造有效样本。
-- `available_sampler()` 改为使用真实 `MemAvailable` 与实际 cgroup `memory.max - memory.current` 余量；`RAM_LIMIT` 只作为应用层 cap，不再以 `RAM_LIMIT - current` 重复扣除。
+## 当前基线
 
-### scope 生命周期
+| 项目 | 最近一次核对结果 |
+| --- | --- |
+| 主工作区 | `/workspace/vps-monitor-lite`，分支 `main`。用 `git rev-parse HEAD` 核对当前提交，`fa4ac57` 是本次同步前的基线 |
+| 本地版本 | 组合 MD5 `5cbd1621cf001b7a765bbb74aeb7f061`。此次产品改动涉及 `active.py`、`function.py`、`main.py`、`panel.py` 和三份测试 |
+| 测试子机 | 2027-01-02 03:42 UTC 从 `11105d46…` 更新至上方本地版本，已备份并重启面板一次，见[部署记录](DEPLOYMENT.md#最近一次部署) |
+| 最近验收 | [独立复查通过](TEST_REPORT.md#模块复查版发布验收)：回环与子机 Nginx HTTPS 均为新版首页 200、未登录会话 401。面板账号查询两个代理仍返回未知；公网登录后交互待用户试用 |
+| 资源配置 | 14 项试用预算；正式 17 项预算和目标负载验收尚未完成 |
+| 本地回归 | Python 3.14.11 普通与 `-O` 各 415 项通过，Chromium 桌面及移动模拟通过；本机真实 scope 预检 `blocked`（退出 2） |
 
-- scope 控制端 ACK 等待改为有超时且识别 EOF，客户端异常退出不会无限遗留后台任务。
-- `RealScopeMeter` 在正式结果后通过 `systemctl show` 确认唯一 scope 已停止；失败路径会 stop 并再次确认。
-- 保留正式路径固定 `/usr/bin/systemd-run --scope` 的限制、唯一 unit、PID/cgroup membership、environment 和内核 peak 交叉校验。
+当前部署来自同步前的 Stage C 工作区。仅检出 `fa4ac57` 不能复现子机版本。MD5 只覆盖五个应用文件，测量工具需另核对 SHA-256。
 
-### 业务绑定与 Fixture
+- 开工先核对 `git worktree list`、`git status --branch`、`git rev-parse HEAD`、`git diff --stat HEAD`、`git diff --check HEAD`。检查冲突、未完成的 Git 操作及涉及文件的实际差异，包含未跟踪文件。
+- 测试和实测证据随本次同步纳入 Git，见[工作区核对](TEST_REPORT.md#工作区核对)。
+- `/workspace/vps-monitor-lite-stage-c` 使用本地 `work/stage-c` 分支。两个工作区同步后可独立推进；原主目录的独立提交 `c1a8c7d` 保留在本地 `backup/pre-sync-c1a8c7d`。
 
-- 缺少 `argon2` 等业务依赖时返回 BLOCKED，而不是把依赖缺失伪装成业务 ERROR/成功。
-- capability 检查先于业务模块导入；操作员 capability 仍只能启用固定业务入口，不能注入 argv/命令/JSON。
-- AuthFixture 继续由自身登记、关闭 Auth、删除临时 vault，并保留 prepare 与 cleanup 的双重异常信息。
+## 下一个子任务
 
-### ProfileWriter / WAL
+**先在临时配置和模拟服务中验证单项启动。** 参见[配置、启停与恢复](ROADMAP.md#2-配置启停与恢复)。本地已完成的[模块复查验收](TEST_REPORT.md#模块只读复查)应作为回归基线。
 
-- journal 和 guard 改为私有临时文件写入、文件 fsync、原子 rename、父目录 fsync、descriptor 级回读验证。
-- journal/guard 临时文件本身也会触发恢复阻塞；journal replace、fsync、回读及 guard 不完整状态均 fail-closed。
-- journal 持久化后才允许 formal/backup 替换；`--force` 仍不能跳过恢复闸门。
-- candidate 冲突检查覆盖正式文件、backup、journal、guard 及其临时文件。
-- journal 已存在或部分持久化时返回 `COMMIT_UNCERTAIN`，不允许继续写入。
+### 已知现象
 
-### 故障注入与跨进程恢复（已完成）
+1. 上次实机核对时，Xray、Cloudflared 的程序文件已在模块目录。安装器只发布程序，返回 `ready=false`。
+2. [子机只读复核](TEST_REPORT.md#测试子机只读复核)确认：面板账号无法连接系统总线，管理员查到两个单元均为 `not-found`。新版界面仍须按面板账号能确认的事实展示，发布面板本身不会补齐服务前提。
+3. 本地两视图共用一次 `/modules` 复查结果。`visible` 仅表示能列出该项，`controllable` 才允许进入单项或批量确认。
+4. WS、XHTTP、REALITY 共用一个 Xray。已存在的入站不需要再写配置；当前面板将这类停止状态标成只读，提示管理员验证并启动，避免空操作报成功。
 
-- 修正故障注入目标：原先部分用例实际命中 guard、journal 回读或首次 rename。现在分别覆盖 guard 与 journal 的写入/文件 fsync、journal 临时文件创建及替换、formal 写入/文件 fsync/替换/目录 fsync，并核对文件内容与残留标记。
-- 新用例复现了外部变更被覆盖、替换失败误清 WAL 和 recheck 同步期间误解除阻塞。`ProfileWriter` 现在在临时文件完成 fsync 后、每次替换前，以及清除 WAL 前复核日志和该阶段应有的 formal/backup 摘要；不匹配保留阻塞，只有日志持久清除后才报告恢复 `outcome`。
-- 在测试临时目录内，独立写入进程使用合成服务环境调用真实 `install()`，以 `os._exit(17)` 在四个时点中断。分别用新解释器执行 CLI `install --force --yes`（均返回 `COMMIT_UNCERTAIN`）及 `recheck`。仅 guard 已替换时维持阻塞；WAL 已持久化、backup 已替换时均判 `ABORTED`；formal 已替换时判 `COMMITTED`。可解除的三种状态均验证重复恢复幂等、文件字节与标记清理。
+### 实施顺序
 
-### 测量证据（已完成）
+1. 从 [function.py](function.py) 的 `_control_blocker()`、`prepare_service()`、`apply_service()` 开始，区分恢复已保存的入站与启动已有配置的共享服务。
+2. 核对 [main.py](main.py) 的 `readiness()` 和 [active.py](active.py) 的 `set_service()`，复用现有资源准入、隔离自检和状态复查。
+3. 先验证单项确认、取消、状态过期及启动失败。批量及混合结果留给后续独立验收。
 
-- `AvailableSamplingTests` 验证逐次读取主机及祖先余量、无限制层级下的应用 cap，以及余量耗尽、读数损坏和限制变化时拒绝采样。完整模拟会话中缺一个 available 边界即为 `incomplete`。
-- 复现并修正 reset 短写误当 `unsupported`、只读回退后尝试写入和 reset 失败后仍执行业务。失败时先阻塞并清理 fixture；增量使用同一 descriptor 的 `pread`，另行打开读出的生命周期峰值用于一致性检查。测试将窗口峰值设为 1,004,096、生命周期峰值设为 1,200,000，确认从 1,000,000 的基线得到 4,096 字节增量。
-- `RealScopeMeter`、`MeasurementSession` 和本地汇总在精简记录前检查起止 scope、事件、峰值、unit、PID 与边界证据。ACK 前独立核对内核读数；缺结束证据、压力/OOM 变化、重复 unit（含 idle 与业务间复用）等不能计入有效样本。补充重算 profile 指纹后仍拒绝矛盾原始读数的测试。
-- 真实管道复现了只到达 `AC` 而写端未关闭时的 ACK 卡死。RESULT/ACK 现按同一条消息的总时限分段读取；模拟 systemd 检查正常释放、状态不明或矛盾、停止超时后的再次确认及异常路径只停止该次 unit。
+### 验收标准
 
-## 已执行验证
+- [ ] 启动前说明共享服务的影响；确认绑定用户、配置和状态，过期、取消或状态不明时不执行。
+- [ ] 缺少归属、单元、单写者、隔离任务或预算时明确拒绝；保留 Cloudflared 启动限制。
+- [ ] 只启动服务不重写入站；成功以服务状态复查为准，失败提示原因及复查入口。
+- [ ] 回归模块复查、两视图切换与默认偏好，实机变更另行授权。
 
-- `python -m py_compile resource_benchmark.py tests/test_resource_benchmark.py`：通过。
-- `git diff --check`：通过。
-- 缺依赖时的初始目标测试：`178` 项，因当前环境没有 `argon2` 出现业务集成错误；代码随后已改为 BLOCKED fail-closed。
-- 在 `/tmp/opencode/stage-c-deps` 安装了测试依赖（不写入仓库）：`argon2-cffi==23.1.0`、`cryptography==44.0.3`、`qrcode==8.0`。
-- `PYTHONPATH=/tmp/opencode/stage-c-deps python -m unittest tests.test_resource_benchmark.StatisticsTests tests.test_resource_benchmark.OrchestrationTests tests.test_resource_benchmark.CommitRecoveryTests -v`：33 项通过。
-- 最近单独执行的业务异常用例：3 项通过。
-- 完整普通模式 `PYTHONPATH=/tmp/opencode/stage-c-deps python -m unittest tests.test_resource_benchmark -v`：194 项通过（15.693 秒）。
-- 完整优化模式 `PYTHONPATH=/tmp/opencode/stage-c-deps python -O -m unittest tests.test_resource_benchmark -v`：194 项通过（15.732 秒）。
-- 上述 194 项为 `34af01e` 基线。故障注入修复后 `CommitRecoveryTests` 共 34 项，已包含在下列完整模块回归中；子进程随父进程使用相同优化级别：
-  - `PYTHONPATH=/tmp/opencode/stage-c-deps python -m unittest tests.test_resource_benchmark`：200 项通过（30.239 秒）。
-  - `PYTHONPATH=/tmp/opencode/stage-c-deps python -O -m unittest tests.test_resource_benchmark`：200 项通过（29.642 秒）。
-- 测量证据修复后，完整模块回归及检查：
-  - `PYTHONPATH=/tmp/opencode/stage-c-deps python -m unittest tests.test_resource_benchmark`：220 项通过（37.704 秒）。
-  - `PYTHONPATH=/tmp/opencode/stage-c-deps python -O -m unittest tests.test_resource_benchmark`：220 项通过（35.849 秒）。
-  - `python -m py_compile resource_benchmark.py tests/test_resource_benchmark.py`、`git diff --check` 通过；冻结文件相对 HEAD 无差异。
-  - 测量验证使用临时 `/proc`、cgroup 文件树、模拟的 reset/内核读数与 systemd 进程返回值，以及真实本地管道。未启动真实 scope、未写宿主机 cgroup。
+### 定向验证
 
-### 本轮：阶段 B 全量 discover（已完成）
+在仓库根目录、已装依赖的 Python 环境中执行：
 
-- Python 3.14.11，使用上述临时目录中的依赖。以下两次运行均无失败、错误或跳过：
-  - `PYTHONPATH=/tmp/opencode/stage-c-deps python -m unittest discover -s tests -v`：392 项通过（78.332 秒）。
-  - `PYTHONPATH=/tmp/opencode/stage-c-deps python -O -m unittest discover -s tests -v`：392 项通过（75.139 秒）。
-- 每次覆盖 8 个模块：`resource_benchmark` 220、`resource_probe` 83、`auth_v1` 37、`panels_v1` 24、`web_v1` 10、`control_v1` 7、`xray_v1` 7、`runner_v1` 4。未出现新的状态机回归。
-- 实机验收 BLOCKED（不属于上述测试的跳过项）：`/usr/bin/systemd-run` 和 `/usr/bin/systemctl` 均不可执行；`capture_environment(service_path=DEFAULT_SERVICE)` 返回 `valid=False`，服务 cgroup 目录不存在；PATH 中未找到 `xray`。真实 scope、内核峰值及 Xray 自检仍待具备服务环境的主机验证，断电恢复也未验收。
+```sh
+python3 -B -m unittest tests.test_panels_v1 tests.test_web_v1 tests.test_control_v1
+python3 -B tests/browser/dual_panel_smoke.py
+git diff --check
+```
 
-## 下一步清单
+浏览器测试另需 Playwright 和 Chromium。完整回归、外部依赖和实机证据的判读见[测试报告](TEST_REPORT.md)。
 
-1. 下一会话生成最终交付报告。核对冻结文件、`git diff --check`、`git status` 和相对 `4880b66` 的提交统计，区分 Stage C 提交、既有 `README.md` 修改及实机验收限制。
+## 本轮接手时容易混淆的事项
 
-## 注意事项
+| 线索 | 当前解释 |
+| --- | --- |
+| 「详细面板已设为默认」 | 两个默认按钮已经共用保存结果；「返回主面板」只切换视图。后续要同步的是其他业务状态。 |
+| `visitor`、访客 IP 查询 | 已移除。打开详细页仍读取 `status`，刷新网络诊断只请求 `serverdiag`，另有浏览器直接检测。 |
+| 缺少预算或 HTTP 503 | 先核对操作名和响应原因。预算未测、内存压力、队列繁忙和提交结果待核对的处理不同。 |
+| `program_installed=true` | 在受管目录或 `PATH` 中检测到程序。服务单元、配置、运行权限与启动验证需要分别确认。 |
+| `verify` 返回 0 | 还要查看 `status`。`incomplete` 只能保留为候选。 |
+| 仓库 `node-panel.service` | 旧模板仍执行 `panel.py`；双面板的受管入口是 `main.py`。 |
 
-- 不要修改 `resource_probe.py` 或其他冻结文件。
-- 本次授权仅适用于上述 Stage C 提交与推送。后续未另获用户授权不要 commit/push；不要 merge/rebase/reset/stash。
-- 当前只验证了临时目录内受控的进程退出与重启恢复。不能据此宣称真实断电、任意并发外部写入、真实 `systemd-run --scope`、真实 `memory.peak` 或真实 Xray 自检已经验收；必须保留 fail-closed 并在最终报告中明确区分。
+## 阶段 C 下一步
+
+[plan.md](plan.md) 记录阶段 C 审计要求，[road.md](road.md) 记录 C–F 原始路线。两份原文保留供追溯；当前执行顺序、退出条件见[资源专项路线](ROADMAP.md#resource-profile-v1)，逐项证据见[阶段 C 核对表](TEST_REPORT.md#阶段-c-核对表)。
+
+1. **恢复现场。** `7d2857f`（阶段 B）及 `e862ba8`（审计基线）均为 HEAD 的祖先。历史 `fix/resource-profile-stage-c` 仍指向 `e862ba8`，缺少后续 `34af01e`、`f1cf37a` 和当前工作区改动。先确认独立修复基线，避免切回旧分支或套用历史补丁。
+2. **优先复核 C4、C8、C10。** 比对受限安装的清单读取与基准的联网查询；核实外部文档的文件身份和来源；验证 `recheck` 后能否确认当前服务环境、恢复中再次中断是否仍阻止误用。先补失败场景与判定依据。
+3. **补实机证据。** 在获准的隔离环境中以实际服务为参照，先跑单次 `idle`，再按[测量流程](DEPLOYMENT.md#正式资源预算)补齐空闲、14 项本机和 3 项外部操作。`diagnostics` 现在只测 `serverdiag`。按操作保留原始读数、退出状态、依赖缺项和重测结果。
+4. **提交验收材料供复核。** 记录 P0 结论、两种 Python 模式、阶段 B 回归、冻结文件差异与目标机限制。目标为 1 vCPU、200,000,000 字节应用上限、无 Swap、1 GB 磁盘；试用校准不能替代正式验收。
+
+## 工作约定
+
+- 每次完成一个可独立验收的子任务。记录复现条件、结果、未决项和下一步；接近会话限制时先交接。
+- 保持单进程、单端口、共享登录会话；保留资源保护和现有认证参数。环境不满足时明确报告阻塞。
+- 阶段 C 代码修复仅限 `resource_benchmark.py` 和 `tests/test_resource_benchmark.py`。冻结 `resource_probe.py`、`tests/test_resource_probe.py`、`auth.py`、`function.py`、`main.py`、`panel.py`、`install.sh`、`update.sh`、`node-panel.service` 与 `.github/workflows/`。已有产品改动单列，保留历史 diff。CI 到 F 才安排，其他冻结项须另获授权。
+- 最小补丁，复用现有入口，不删测试、不降低断言。保持 Argon2id 参数；不自动迁移或重置旧认证数据。证据不明时拒绝操作，不能用 RSS 轮询或模拟结果替代正式测量。
+- **SSH 可跨会话沿用。** 用户已确认可在原 1 小时授权的剩余时间内，复用 `node-panel-nginx-temp` 身份和已有 `known_hosts` 连接同一台 NAT 测试子机，按需只读核对服务、配置状态和部署版本。首次收到授权通知约为 2027-01-02 03:30 UTC，最迟按 04:30 UTC 截止；若实际更早失效，以实际为准。切换会话不重新计时。连接前核对时间与原主机指纹，授权到期后重新确认。
+- 上次部署和一次面板重启已完成。后续远端写入、安装、部署、服务启停及实机测量按当次明确授权执行。保留认证库、现有模块和用户配置。
+- 保留工作区已有修改。提交、推送、合并、变基、重置或暂存工作区变更（`stash`）须另获授权。
+- 文档和测试输出不记录公网入口、密码、私钥、会话、恢复密钥或真实节点链接。
+
+## 可复制的提示词
+
+以下是给项目负责人的模板。每次按目的选一段发送；阅读本页本身不代表要执行这些任务。
+
+### 继续产品开发
+
+```text
+请接手 /workspace/vps-monitor-lite。先读 HANDOFF.md，核对当前分支、HEAD、工作区改动和相关代码，保留已有修改。
+本轮只完成「下一个子任务」。从 ROADMAP.md 取验收标准，按需查 ARCHITECTURE.md 和 TEST_REPORT.md。先复现，再做最小改动并运行相关测试。
+遵守「工作约定」。原 SSH 授权有效期内可沿用已有连接配置，只读核对同一台 NAT 测试子机；过期后继续本地开发。未经另行授权不修改服务器、不部署、不重启、不提交或推送。
+完成后按「接手先看」更新有变化的文档，汇报改动、验证结果、阻塞和下一步，然后停止。
+```
+
+如要指定功能或修复，把第二行第一句换成具体目标，例如「本轮只补主面板的内存概览，验收时覆盖读取失败、有限额和无限额场景。」
+
+### 复核 Resource Profile 阶段 C
+
+```text
+请在 /workspace/vps-monitor-lite-stage-c 只读复核 Resource Profile V1 阶段 C。先读 HANDOFF.md 的「阶段 C 下一步」和「工作约定」。
+对照 ROADMAP.md 的 C4、C8、C10，查 ARCHITECTURE.md 的操作映射、TEST_REPORT.md 的核对表和实际代码、测试。需要核对原始要求时再查 plan.md 和 road.md。
+逐项给出代码位置、已有证据、缺口和建议的首个修复任务。可按「工作约定」沿用有效 SSH 做只读核对，区分本地验证与实机证据；本轮不修改文件、不启动测量、不进入 D。
+```
+
+### 准备发布或回退
+
+```text
+请在 /workspace/vps-monitor-lite 阅读 HANDOFF.md、DEPLOYMENT.md，并对照 CHANGELOG.md、TEST_REPORT.md 和本地实际差异。
+只生成发布与回退方案：列出待交付文件、版本与摘要、依赖和预算兼容性、备份范围、健康检查、失败条件和恢复步骤。标明哪些远端状态还需现场核对。
+可按「工作约定」沿用有效 SSH 只读核对部署基线。本轮不替换文件、不重启服务，不把预案记成已部署。
+```
+
+### 结束会话或中途交接
+
+```text
+请为当前项目工作区做本轮交接。核对实际路径、分支、diff 和本轮测试输出，按 HANDOFF.md「接手先看」只更新有变化的文档。
+在 HANDOFF.md 写清当前状态、完成到哪一步、未通过或未测项，以及下次第一步。已有记录保留可追溯的版本与日期，未验收的任务不要勾选。
+最后给我一段可直接复制到下次会话的接续提示词，包含项目路径、具体任务、验收条件和操作边界。本轮不继续开发、不部署、不提交。
+```
+
+拆分前的原始输出、临时环境命令、逐次版本摘要和旧交接记录见 [2027-01-02 归档](docs/archive/HANDOFF-2027-01-02.md)。归档只供追溯。

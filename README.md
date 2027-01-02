@@ -5,7 +5,7 @@
 **V1.0 plus 正在开发，尚未通过生产验收。** 当前入口是 [`main.py`](main.py)，[`panel.py`](panel.py) 提供详细视图。仓库暂未提供从空白 VPS 到双面板的一键部署流程。旧版 `install.sh`、`update.sh` 和 `node-panel.service` 不能直接用于部署或升级到此版本。
 
 - **主面板**：查看服务状态，管理密码、API Key 和加密备份，预览并确认 Xray 配置变更。
-- **详细面板**：运行网络诊断，查看可识别的 VLESS 节点，复制分享链接或按需生成 SVG 二维码。节点名称和默认面板偏好单独保存，重命名不会改写 Xray 入站配置。
+- **详细面板**：检测浏览器网络和 VPS 出站连接，查看可识别的 VLESS 节点，复制分享链接或按需生成 SVG 二维码。节点名称和默认面板偏好单独保存，重命名不会改写 Xray 入站配置。
 
 主面板“plus 开发版”后的 MD5 用于区分代码版本。服务启动时依次拼接 `active.py`、`auth.py`、`function.py`、`main.py`、`panel.py`（如已安装）的文件内容计算 MD5。更新代码后重启服务并刷新页面即可核对；修改配置或登录数据不会改变这个值。
 
@@ -200,7 +200,16 @@ python main.py "${panel_args[@]}"
 | Xray 节点与配置 | `xray` 需在面板进程的 `PATH` 中。仅当本进程确实是 Xray 配置的唯一写入者时，才加 `--single-writer` 启用后端。`--xray-config` 默认指向 `/usr/local/etc/xray/config.json`。 |
 | 候选配置自检 | 还需 `systemd-run`、`systemctl`、管理员预建的 `--task-slice` 和实测的 `--task-memory-max`（字节）。该参数是隔离任务的内存上限，不能直接套用操作的增量预算。 |
 | Cloudflared | `--cloud-config` 指向已有配置。Tunnel 和 DNS 由管理员维护；当前版本缺少可靠的启动验证，面板会拒绝开启 Cloudflared。 |
-| 模块安装 | 下载并校验程序文件，不覆盖已有文件，不创建缺失的 systemd 单元或服务配置，也不自动启动代理。 |
+| 模块安装 | Xray 和 Cloudflared 使用管理员暂存的固定版本。点击“安装”查看版本及缺项，确认后才发布程序文件。WS、XHTTP、REALITY 共用一个 Xray。 |
+
+#### 模块管理的受限安装
+
+管理员先核对官方制品摘要，在隔离环境中核对程序版本，再将对应清单放入 `--resource-profile` 指定的运行配置顶层 `module_store`。该文件与暂存目录须归 root，组和其他用户不可写。清单包含：
+
+- `directory`：独立的绝对路径。目录下放置 root 持有的只读普通文件 `xray.pkg` 和 `cloudflared.pkg`（0444，均为程序本体，Xray 需先从官方压缩包中提取）。子目录 `bin/` 由面板用户独占（0700），至少预留 150 MiB。不要用符号链接。
+- `releases`：以 `xray`、`cloudflared` 为键。各项包含 `version`、当前架构的官方文件名 `asset`、官方制品的 `sha256`、暂存程序的字节数 `size` 和 `binary_sha256`。两项摘要均为 64 位小写十六进制，Cloudflared 的两项摘要相同。
+
+除登录和保留量外，还需实测 `module-metadata` 及相应的 `install-xray` 或 `install-cloudflared` 预算。清单缺项不会回退到下载最新版。确认令牌限当前会话使用一次，120 秒有效；取消即作废。面板重新校验并发布到 `bin/`，不覆盖已有程序，不创建 systemd 单元、不改配置、不自动启动。程序已安装时，服务单元和配置仍可能缺失。
 
 ## 常见问题
 

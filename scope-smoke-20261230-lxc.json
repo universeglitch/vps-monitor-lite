@@ -1,0 +1,344 @@
+{
+  "status": "ok",
+  "kernel": "6.12.107+deb13-cloud-amd64",
+  "service_cgroup": "/system.slice/stage-c-idle-ref-2kt2X4fCSv.service",
+  "slice": "system.slice",
+  "environment": {
+    "benchmark_version": "resource-benchmark-v1",
+    "probe_version": "resource-probe-v1",
+    "generated_at": "2026-12-30T18:27:14.230969+00:00",
+    "valid": true,
+    "issues": [],
+    "system": {
+      "cpu_count": 1,
+      "arch": "x86_64",
+      "python_version": "3.13.5",
+      "page_size": 4096
+    },
+    "meminfo": {
+      "MemTotal": 268435456,
+      "MemAvailable": 242736128,
+      "SwapTotal": 0,
+      "SwapFree": 0
+    },
+    "cgroup": {
+      "valid": true,
+      "version": 2,
+      "mount_root": "/",
+      "mount_point": "/sys/fs/cgroup",
+      "self_path": "/system.slice/stage-c-idle-ref-2kt2X4fCSv.service",
+      "controllers": {
+        "controllers": [
+          "cpu",
+          "io",
+          "memory",
+          "pids"
+        ],
+        "controllers_status": "ok",
+        "subtree": [
+          "memory",
+          "pids"
+        ],
+        "subtree_status": "ok"
+      },
+      "levels": [
+        {
+          "path": "/system.slice/stage-c-idle-ref-2kt2X4fCSv.service",
+          "dir": "/sys/fs/cgroup/system.slice/stage-c-idle-ref-2kt2X4fCSv.service",
+          "current": 1228800,
+          "max": 199999488,
+          "max_unlimited": false,
+          "peak": 2916352,
+          "peak_status": "ok",
+          "events": {
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "low": 0
+          },
+          "events_low_present": true,
+          "high": null,
+          "high_status": "unlimited",
+          "swap_max": 0,
+          "swap_max_status": "ok",
+          "subtree": [],
+          "subtree_status": "ok"
+        },
+        {
+          "path": "/system.slice",
+          "dir": "/sys/fs/cgroup/system.slice",
+          "current": 94797824,
+          "max": null,
+          "max_unlimited": true,
+          "peak": 224178176,
+          "peak_status": "ok",
+          "events": {
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "low": 0
+          },
+          "events_low_present": true,
+          "high": null,
+          "high_status": "unlimited",
+          "swap_max": null,
+          "swap_max_status": "unlimited",
+          "subtree": [
+            "memory",
+            "pids"
+          ],
+          "subtree_status": "ok"
+        },
+        {
+          "path": "/",
+          "dir": "/sys/fs/cgroup",
+          "current": 105611264,
+          "max": null,
+          "max_unlimited": true,
+          "peak": 234967040,
+          "peak_status": "ok",
+          "events": {
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "low": 0
+          },
+          "events_low_present": true,
+          "high": null,
+          "high_status": "unlimited",
+          "swap_max": null,
+          "swap_max_status": "unlimited",
+          "subtree": [
+            "memory",
+            "pids"
+          ],
+          "subtree_status": "ok"
+        }
+      ]
+    },
+    "fingerprint": "0e3995e12d7e8c642843233bae69f23bbaac6c9ac1cf55e049a9b681f272726d"
+  },
+  "reasons": [],
+  "measurement": {
+    "boundary": "d4bf4ba3e056820fd6360048b30f1981bc2ab9e98d23f6eba4890a67ee00f14d",
+    "cleanup_issue": null,
+    "final_peak": 19173376,
+    "final_scope_envelope": {
+      "controllers": {
+        "controllers": [
+          "cpu",
+          "io",
+          "memory",
+          "pids"
+        ],
+        "controllers_status": "ok",
+        "subtree": [
+          "memory",
+          "pids"
+        ],
+        "subtree_status": "ok"
+      },
+      "levels": [
+        {
+          "current": 19156992,
+          "dir": "/sys/fs/cgroup/system.slice/vps-bench-a682af56e930e9dc9f31f2238c1b74a2.scope",
+          "events": {
+            "high": 0,
+            "low": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0
+          },
+          "events_low_present": true,
+          "high": null,
+          "high_status": "unlimited",
+          "max": 199999488,
+          "max_unlimited": false,
+          "path": "/system.slice/vps-bench-a682af56e930e9dc9f31f2238c1b74a2.scope",
+          "peak": 19177472,
+          "peak_status": "ok",
+          "subtree": [],
+          "subtree_status": "ok",
+          "swap_max": 0,
+          "swap_max_status": "ok"
+        },
+        {
+          "current": 113741824,
+          "dir": "/sys/fs/cgroup/system.slice",
+          "events": {
+            "high": 0,
+            "low": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0
+          },
+          "events_low_present": true,
+          "high": null,
+          "high_status": "unlimited",
+          "max": null,
+          "max_unlimited": true,
+          "path": "/system.slice",
+          "peak": 224178176,
+          "peak_status": "ok",
+          "subtree": [
+            "memory",
+            "pids"
+          ],
+          "subtree_status": "ok",
+          "swap_max": null,
+          "swap_max_status": "unlimited"
+        },
+        {
+          "current": 124592128,
+          "dir": "/sys/fs/cgroup",
+          "events": {
+            "high": 0,
+            "low": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0
+          },
+          "events_low_present": true,
+          "high": null,
+          "high_status": "unlimited",
+          "max": null,
+          "max_unlimited": true,
+          "path": "/",
+          "peak": 234967040,
+          "peak_status": "ok",
+          "subtree": [
+            "memory",
+            "pids"
+          ],
+          "subtree_status": "ok",
+          "swap_max": null,
+          "swap_max_status": "unlimited"
+        }
+      ],
+      "mount_point": "/sys/fs/cgroup",
+      "mount_root": "/",
+      "self_path": "/system.slice/vps-bench-a682af56e930e9dc9f31f2238c1b74a2.scope",
+      "valid": true,
+      "version": 2
+    },
+    "increment": 8192,
+    "op": "idle",
+    "pid": 182753,
+    "pre_current": 19165184,
+    "reset": "applied",
+    "scope_envelope": {
+      "controllers": {
+        "controllers": [
+          "cpu",
+          "io",
+          "memory",
+          "pids"
+        ],
+        "controllers_status": "ok",
+        "subtree": [
+          "memory",
+          "pids"
+        ],
+        "subtree_status": "ok"
+      },
+      "levels": [
+        {
+          "current": 18939904,
+          "dir": "/sys/fs/cgroup/system.slice/vps-bench-a682af56e930e9dc9f31f2238c1b74a2.scope",
+          "events": {
+            "high": 0,
+            "low": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0
+          },
+          "events_low_present": true,
+          "high": null,
+          "high_status": "unlimited",
+          "max": 199999488,
+          "max_unlimited": false,
+          "path": "/system.slice/vps-bench-a682af56e930e9dc9f31f2238c1b74a2.scope",
+          "peak": 18956288,
+          "peak_status": "ok",
+          "subtree": [],
+          "subtree_status": "ok",
+          "swap_max": 0,
+          "swap_max_status": "ok"
+        },
+        {
+          "current": 113500160,
+          "dir": "/sys/fs/cgroup/system.slice",
+          "events": {
+            "high": 0,
+            "low": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0
+          },
+          "events_low_present": true,
+          "high": null,
+          "high_status": "unlimited",
+          "max": null,
+          "max_unlimited": true,
+          "path": "/system.slice",
+          "peak": 224178176,
+          "peak_status": "ok",
+          "subtree": [
+            "memory",
+            "pids"
+          ],
+          "subtree_status": "ok",
+          "swap_max": null,
+          "swap_max_status": "unlimited"
+        },
+        {
+          "current": 124592128,
+          "dir": "/sys/fs/cgroup",
+          "events": {
+            "high": 0,
+            "low": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0
+          },
+          "events_low_present": true,
+          "high": null,
+          "high_status": "unlimited",
+          "max": null,
+          "max_unlimited": true,
+          "path": "/",
+          "peak": 234967040,
+          "peak_status": "ok",
+          "subtree": [
+            "memory",
+            "pids"
+          ],
+          "subtree_status": "ok",
+          "swap_max": null,
+          "swap_max_status": "unlimited"
+        }
+      ],
+      "mount_point": "/sys/fs/cgroup",
+      "mount_root": "/",
+      "self_path": "/system.slice/vps-bench-a682af56e930e9dc9f31f2238c1b74a2.scope",
+      "valid": true,
+      "version": 2
+    },
+    "status": "ok",
+    "unit": "vps-bench-a682af56e930e9dc9f31f2238c1b74a2.scope"
+  },
+  "shutdown_checks": [
+    {
+      "unit": "vps-bench-a682af56e930e9dc9f31f2238c1b74a2.scope",
+      "state": {
+        "ControlGroup": "",
+        "LoadState": "not-found",
+        "ActiveState": "inactive",
+        "SubState": "dead"
+      }
+    }
+  ]
+}
